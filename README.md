@@ -10,11 +10,11 @@
   <a href="https://github.com/skstussy/ha-hikvision-bridge-card/releases"><img src="https://img.shields.io/github/v/release/skstussy/ha-hikvision-bridge-card?include_prereleases&sort=semver&style=for-the-badge&logo=github" alt="Latest Release"></a>
   <a href="https://img.shields.io/github/downloads/skstussy/ha-hikvision-bridge-card/latest/total?style=for-the-badge&logo=home-assistant&logoColor=white"><img src="https://img.shields.io/github/downloads/skstussy/ha-hikvision-bridge-card/latest/total?style=for-the-badge&logo=home-assistant&logoColor=white" alt="Latest Release Downloads"></a>
   <a href="https://github.com/skstussy/ha-hikvision-bridge-card"><img src="https://img.shields.io/badge/Home%20Assistant-Custom%20Card-41BDF5?style=for-the-badge&logo=home-assistant&logoColor=white" alt="Home Assistant Custom Card"></a>
-  <a href="https://www.hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Bundled%20Card-41BDF5.svg?style=for-the-badge&logo=home-assistant&logoColor=white" alt="HACS Frontend"></a>
+  <a href="https://www.hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Frontend-41BDF5.svg?style=for-the-badge&logo=home-assistant&logoColor=white" alt="HACS Frontend"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/skstussy/ha-hikvision-bridge-card"><img src="https://img.shields.io/github/stars/skstussy/hikvision-ptz-card?style=social" alt="Stars"></a>
+  <a href="https://github.com/skstussy/ha-hikvision-bridge-card"><img src="https://img.shields.io/github/stars/skstussy/ha-hikvision-bridge-card?style=social" alt="Stars"></a>
   <a href="https://github.com/skstussy/ha-hikvision-bridge-card/issues"><img src="https://img.shields.io/github/issues/skstussy/ha-hikvision-bridge-card" alt="Issues"></a>
   <a href="https://github.com/skstussy/ha-hikvision-bridge-card/releases"><img src="https://img.shields.io/github/downloads/skstussy/ha-hikvision-bridge-card/total" alt="Downloads"></a>
 </p>
@@ -34,8 +34,8 @@
 - ✅ Improved Alarm Dashboard display
 - ✅ Storage panel accent and tint synchronization fixes
 - ✅ Better mobile-aware layout direction
-- 🚧 Playback controls and recording access UI in progress
-- 🔜 Audio and walkie-talkie controls planned
+- ✅ Playback controls with clip boundaries and configurable jumps
+- Speaker controls for supported Home Assistant camera streams
 
 ## 🚀 Priority Support
 
@@ -59,12 +59,15 @@ These legends help fuel development.
 
 ## What this card is
 
-A custom **Lovelace dashboard card** for the Hikvision PTZ integration, built to provide an elegant control surface for live viewing, PTZ actions, playback workflows, and rich system information inside Home Assistant.
+This Lovelace card provides live viewing, PTZ controls, playback and recorder information for [HA Hikvision Bridge](https://github.com/skstussy/ha-hikvision-bridge). Install the card and integration separately.
 
-This card is now bundled inside the main **Hikvision PTZ** repository so the backend and Lovelace UI can be versioned together from one place:
+## 1.7.0b1 prerelease
 
-**Hikvision PTZ (ISAPI Proxy)**  
-https://github.com/skstussy/ha-hikvision-bridge-card
+Back up Home Assistant, then enable prereleases for both repositories in HACS.
+Install [Bridge 1.2.0b1](https://github.com/skstussy/ha-hikvision-bridge/releases/tag/1.2.0b1)
+and restart Home Assistant before upgrading the card. Refresh your dashboard after the update.
+Keep your existing YAML and HACS resource. Add a manual resource only for manual installations.
+See the [upgrade notes](RELEASE-1.7.0b1.md) for behavior changes and rollback instructions.
 
 ## Why this card exists
 
@@ -90,16 +93,16 @@ It is built for users who want more than a basic camera tile:
 - Position and state visibility where available
 
 ### 🎥 Live video handling
-- WebRTC support
-- RTSP support
-- Direct RTSP path support
-- Snapshot mode support
-- Playback-aware rendering
+- Live video, snapshots and recordings use Home Assistant's picture entity player.
+- The stream mode selects how the backend gets video. The card does not need a recorder URL.
+- Playback uses `playback_active` and `playback_requested_time` from the camera.
+- Speaker audio depends on the camera stream. This backend does not provide talkback. The card never requests microphone access.
 
 ### 📼 Playback UI
-- Designed to support recorded playback workflows from the backend integration
-- Planned back, forward, pause, and preset seek controls
-- Planned robust restart-at-timestamp seek behavior
+- Select a time in your browser's time zone and choose **Play**. The card sends the selected instant in UTC. The recording badge shows the last start time confirmed by Home Assistant. Editing the time field alone leaves the recording unchanged.
+- The jump buttons display the effective interval. Relative jumps from legacy recordings with no time zone preserve the recorder's local time.
+- The timeline appears only while playing a recording with valid start and end times from the recorder. Choose a time on the slider to seek within that clip.
+- **Pause** pauses the local view. **Return to live** stops recording playback for the camera.
 
 ### 🧾 Information panels
 - Camera Information
@@ -132,47 +135,55 @@ Design goals include:
 
 ### Step 1 — Install the backend integration first
 
-This card expects entities and attributes provided by:
+Install and configure [HA Hikvision Bridge](https://github.com/skstussy/ha-hikvision-bridge) first. Use a backend build that exposes `entry_id` and `channel` on the camera and sensor entities. Check those attributes in Home Assistant under Developer Tools → States. The card sends a single timed pulse for each lens action. The backend handles stopping the pulse, so the old `lens_stop_safeguard` option is ignored.
 
-```text
-https://github.com/skstussy/ha-hikvision-bridge-card
-```
+### Step 2 — Install the card
 
-Install and configure the integration before adding the card.
-
-### Step 2 — Install the bundled card
-
-This repository now carries the card source directly as `hikvision-ptz-card.js`.
-
-#### Current install path
-
-1. Copy `hikvision-ptz-card.js` from this repo into:
+1. Copy `ha-hikvision-bridge-card.js` to the following location.
 
    ```text
-   /config/www/hikvision-ptz-card.js
+   /config/www/ha-hikvision-bridge-card.js
    ```
 
 2. Open **Settings → Dashboards → Resources**
 3. Add a new resource:
 
-   - **URL:** `/local/hikvision-ptz-card.js`
+   - **URL:** `/local/ha-hikvision-bridge-card.js`
    - **Type:** `JavaScript Module`
 
 4. Refresh the browser
 
-> This keeps the project in one repo today without modifying the existing functional code path. Future work can make card loading more automatic from the integration side.
+If the browser still shows an older card, hard refresh it and check that only one JavaScript resource registers the card. Run `node --test tests/compatibility.test.cjs tests/review_85_card.test.cjs tests/review_98_card.test.cjs tests/ui.test.cjs tests/review_113_card.test.cjs` from the card repository to check compatibility offline.
+
+### Camera controls and status
+
+- Existing YAML using `stream_profile` still selects the configured profile. An explicit `stream_channel` takes precedence, including `auto`.
+- Holding a direction waits for each movement to finish. Releasing it cancels the next repeat. Grid audio follows the primary tile, and the card returns to single view when only one camera remains.
+
+- The selected camera stays tied to its recorder. If it goes offline, choose another camera explicitly or wait for it to return. Automatic stream settings follow the selection.
+- Return to center uses the speed and duration recorded for each axis and waits for pending PTZ requests. After a preset, an uncertain movement or incompatible settings on one axis, verify the live position and choose **Set Home** to reset the counters. PTZ duration is limited to 100–5,000 ms and return delay to 50–5,000 ms.
+- After a camera revision changes, select the camera again to establish a fresh reference. Use the matching backend for revision checks. Return to center is an estimate based on timed movements.
+- **Jump multiplier** scales the forward and backward seek buttons. With a 5-second jump and a 2× multiplier, each click moves 10 seconds. It defaults to 1× and leaves video playback speed unchanged.
+- Missing space measurements display as unknown. A measured zero free space indicates a full disk.
+- Alarm counts cover the selected camera and its recorder. Incomplete coverage means at least one signal is unavailable or the alarm stream is disconnected. Storage health can also be unknown.
+- The audio panel shows clip duration, sample count, frames and sample rate. This action does not save a recording.
 
 
 ## 🧠 Basic usage
 
-Add the card to a dashboard:
+With automatic discovery, the card pairs each camera with sensors from the same recorder. To limit discovery to one recorder, add `entry_id` to the card configuration using the value on a bridge camera. With `auto_discover: false`, set `camera_entity` on each item in `cameras` if recorders share a channel number. A channel number alone cannot identify a camera in that case.
+
+A basic card configuration follows.
 
 ```yaml
-type: custom:hikvision-ptz-card
+type: custom:ha-hikvision-bridge-card
 title: Front Yard PTZ
 auto_discover: true
 speed: 50
 
+card_mode: full
+layout: standard
+theme: auto
 controls_mode: always
 accent_color: "#03a9f4"
 panel_tint: 8
@@ -207,21 +218,26 @@ Best results come from using both repositories together:
 
 Together they form the complete experience.
 
-## 📱 Mobile and dashboard design goals
+## 📱 Layout and appearance
 
-This card has been iterated heavily to feel more refined in actual use, especially on compact screens.
+Existing YAML continues to work without adding settings. The visual editor updates the setting you change and preserves other options, including custom camera lists.
 
-It is being pushed toward a true one-object control experience where PTZ, Zoom, Focus, Iris, and speed controls feel like one unified interface instead of floating pieces.
+| Setting | Choices | Default |
+| --- | --- | --- |
+| `card_mode` | `full` shows the dashboard tools. `mini` keeps the camera overlay and idle cycling. | `full` |
+| `layout` | `compact`, `standard` or `expanded` adjust spacing on the full card. | `standard` |
+| `theme` | `auto` follows Home Assistant. Choose `light` or `dark` for a fixed appearance. | `auto` |
+| `controls_mode` | `always` opens PTZ initially. `toggle` starts collapsed. | `always` |
+
+- **PTZ** groups pan, tilt, zoom, speed, home and lens controls. The counters estimate movement from commands. After an uncertain move, check the view before resetting the home reference.
+- **Playback** appears when the recorder supports it. The panel uses the configured jump presets and multiplier.
+- **Alarms** lists active events first and identifies incomplete coverage.
+- **More** contains stream selectors, camera details, audio, storage and diagnostics. Expand **Diagnostics** for version information.
+- Use Tab to move between controls and Escape to close a tool. Active playback remains accessible until you choose **Return to live**. The card respects reduced-motion preferences.
 
 ## 📌 Roadmap / backlog
 
-### Playback controls
-- Add recorded playback controls to match backend progress
-- Add configurable seek presets
-- Keep playback UX predictable and robust
-
 ### Audio controls
-- Speaker controls
 - Microphone controls
 - Walkie-talkie UI
 
