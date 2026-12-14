@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b3";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b4";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -2474,6 +2474,13 @@ _toggleDebugFilter(kind, value) {
     return this._hass?.states?.[entityId] || null;
   }
 
+  // Home Assistant appends the Info sensor's label to the camera name.
+  // Keep configured aliases and the underlying entity names untouched.
+  _cameraLabel(value, fallback) {
+    const label = String(value || "").trim().replace(/\s+info$/i, "");
+    return this._normalizeName(label, fallback);
+  }
+
   _normalizeName(value, fallback) {
     const raw = String(value || fallback || "").trim();
     if (!raw) return fallback || "Camera";
@@ -2813,7 +2820,8 @@ _toggleDebugFilter(kind, value) {
       const stateName = (infoEntity?.state && !["streaming", "idle", "unknown", "unavailable"].includes(String(infoEntity.state).toLowerCase()))
         ? infoEntity.state
         : null;
-      const name = this._normalizeName(manual?.name || infoName || friendly || stateName, `Camera ${ch}`);
+      const name = manual?.name ? this._normalizeName(manual.name, `Camera ${ch}`)
+        : this._cameraLabel(infoName || friendly || stateName, `Camera ${ch}`);
 
       cameras.push({
         channel: ch,
@@ -2901,7 +2909,8 @@ _toggleDebugFilter(kind, value) {
       if (!manual && platform !== "ha_hikvision_bridge" && !(attrs.entry_id && attrs.channel != null)) continue;
       const reason = attrs.restored ? "Not loaded" : attrs.identity_uncertain ? "Check identity" :
         attrs.online === false ? "Offline" : attrs.card_visible === false ? "No stream" : "Unavailable";
-      result.push({ name:this._normalizeName(manual?.name || attrs.friendly_name, id.slice(7).replaceAll("_"," ")),
+      const fallback = id.slice(7).replaceAll("_"," ");
+      result.push({ name:manual?.name ? this._normalizeName(manual.name, fallback) : this._cameraLabel(attrs.friendly_name, fallback),
         channel:attrs.channel ?? manual?.channel, camera_entity:id, reason });
     }
     return result.sort((a,b) => Number(a.channel ?? Infinity) - Number(b.channel ?? Infinity));
@@ -6224,7 +6233,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const cardMode = this._normalizeCardMode(this.config.card_mode);
     const isMiniMode = cardMode === "mini";
     const speedPlacement = String(this.config.speed_position || (this.config.speed_orientation === "horizontal" ? "below" : "right")).toLowerCase();
-    const cameraInfoName = this.pickValue([info, camAttrs], ["device_name", "name", "friendly_name"], cameraEntity?.attributes?.friendly_name || "-");
+    const cameraInfoName = this._cameraLabel(
+      this.pickValue([info, camAttrs], ["device_name", "name", "friendly_name"], cameraEntity?.attributes?.friendly_name), "-"
+    );
     const cameraInfoChannel = String(cam.channel || this.pickValue([info, camAttrs], ["channel"], "-"));
     const cameraInfoIdentityRows = [
       ["Entity", entityName],
@@ -7128,7 +7139,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           /* The mini pad has an explicit switch. Invisible controls must never intercept taps. */
           .hc-shell .is-mini .hik-video-ptz-overlay[hidden] { display:none !important; }
           .hc-shell .is-mini .hik-video-ptz-overlay:not([hidden]),
-          .hc-shell .is-mini .hik-video-media-overlay:has(#hik-mini-ptz) { opacity:1; transform:none; z-index:6; }
+          .hc-shell .is-mini .hik-video-media-overlay.has-ptz { opacity:1; transform:none; z-index:6; }
           .hc-shell .is-mini .hik-video-ptz-surface { inset:6px 10px 58px; --pad-size:clamp(34px,9cqw,44px); }
           .hc-shell .is-mini .hik-video-ptz-pad { top:50%; bottom:auto; transform:translateY(-50%);
             grid-template-columns:repeat(3,var(--pad-size)); gap:3px; }
@@ -7383,7 +7394,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
                       </div>
                     </div>
                   ` : ""}
-                  <div class="hik-video-media-overlay">
+                  <div class="hik-video-media-overlay${miniPtz ? " has-ptz" : ""}">
                     ${miniPtz && !ptz ? `<div class="hc-mini-help" role="status" hidden>PTZ unavailable. ${this.escapeHtml(ptzUnsupportedReason || "The bridge has not confirmed PTZ support for this channel.")}</div>` : ""}
                     ${showMiniActionBar ? `
                       <div class="hik-video-media-bottom is-mini-actions" role="toolbar" aria-label="Mini video actions">
@@ -8161,7 +8172,8 @@ class HikvisionPTZCardEditor extends HTMLElement {
     const videoMode = this.config.video_mode || "rtsp_direct";
     const configuredStreamMode = this.config.stream_mode || "auto";
     const configuredStreamChannel = this.config.stream_channel ?? this.config.stream_profile ?? "auto";
-    const controlsMode = this.config.controls_mode || "always";
+    const controlsMode = this.config.show_controls === false ? "hidden" :
+      this.config.controls_mode === "toggle" ? "toggle" : "always";
     const cardMode = this.config.card_mode || "full";
     const speedPosition = String(this.config.speed_position || (this.config.speed_orientation === "horizontal" ? "below" : "right")).toLowerCase();
     const accent = this.config.accent_color || "#03a9f4";
@@ -8188,7 +8200,7 @@ class HikvisionPTZCardEditor extends HTMLElement {
         .hc-editor :is(input,select,summary):focus-visible { outline:2px solid var(--primary-color); outline-offset:2px; }
       </style>
       <div class="hc-editor">
-        <strong>Hikvision camera card</strong>
+        <strong>Hikvision camera card · ${HIKVISION_BRIDGE_CARD_FRONTEND_VERSION}</strong>
 
         ${this._section(
           "General",
@@ -8221,12 +8233,13 @@ class HikvisionPTZCardEditor extends HTMLElement {
                 <option value="sub" ${String(configuredStreamChannel).toLowerCase() === "sub" ? "selected" : ""}>Sub-stream</option>
               </select>
             `, "Maps to the backend stream profile selection. Use Main stream for the highest quality feed, or leave on Follow backend state.")}
-            ${this._field("controls_mode", "Controls display", `
+            ${this._field("controls_mode", "PTZ controls", `
               <select id="controls_mode" style="width:100%;">
-                <option value="always" ${controlsMode === "always" ? "selected" : ""}>Always show controls</option>
-                <option value="toggle" ${controlsMode === "toggle" ? "selected" : ""}>Open with PTZ</option>
+                <option value="always" ${controlsMode === "always" ? "selected" : ""}>Show PTZ button and open pad</option>
+                <option value="toggle" ${controlsMode === "toggle" ? "selected" : ""}>Show PTZ button only</option>
+                <option value="hidden" ${controlsMode === "hidden" ? "selected" : ""}>Hide PTZ controls</option>
               </select>
-            `, "Choose whether PTZ starts open on full and mini cards.")}
+            `, "In live view, tap PTZ to open or close the pad. Mini cards keep the button visible when enabled.")}
             ${this._field("card_mode", "Card mode", `
               <select id="card_mode" style="width:100%;">
                 <option value="full" ${cardMode === "full" ? "selected" : ""}>Full card</option>
@@ -8307,7 +8320,6 @@ class HikvisionPTZCardEditor extends HTMLElement {
             ${this.rowCheckbox("show_stream_info", "Show stream info", this.config.show_stream_info !== false)}
             ${this.rowCheckbox("show_stream_mode_info", "Show stream mode info", this.config.show_stream_mode_info !== false)}
             ${this.rowCheckbox("show_alarm_dashboard", "Show alarm dashboard", this.config.show_alarm_dashboard !== false)}
-            ${this.rowCheckbox("show_controls", "Show PTZ controls", this.config.show_controls !== false)}
             ${this.rowCheckbox("show_dvr_info", "Show NVR system info", this.config.show_dvr_info !== false)}
             ${this.rowCheckbox("show_storage_info", "Show NVR storage info", this.config.show_storage_info !== false)}
             ${this.rowCheckbox("show_position_info", "Show PTZ position tracker", this.config.show_position_info !== false)}
@@ -8340,7 +8352,7 @@ class HikvisionPTZCardEditor extends HTMLElement {
       "show_playback_panel", "show_audio_controls", "mute_during_talk",
       "auto_discover", "show_title", "show_camera_chips", "mini_camera_cycle_seconds", "show_status_pills",
       "show_camera_info", "show_stream_info", "show_stream_mode_info", "show_alarm_dashboard",
-      "show_controls", "show_dvr_info", "show_storage_info", "show_position_info",
+      "show_dvr_info", "show_storage_info", "show_position_info",
       "debug_enabled",
       "max_pan_steps", "max_tilt_steps", "max_zoom_steps", "return_step_delay",
     ].forEach((id) => {
@@ -8349,6 +8361,8 @@ class HikvisionPTZCardEditor extends HTMLElement {
   }
 
   _valueChanged(id) {
+    const ptzMode = this._stringValue("controls_mode",
+      this.config.show_controls === false ? "hidden" : this.config.controls_mode || "always");
     const playbackPresets = this._stringValue("playback_presets", "")
       .split(",")
       .map((value) => Number(String(value).trim()))
@@ -8370,7 +8384,7 @@ class HikvisionPTZCardEditor extends HTMLElement {
       video_mode: this._stringValue("video_mode", this.config.video_mode || "rtsp_direct"),
       stream_mode: this._stringValue("stream_mode", this.config.stream_mode || "auto"),
       stream_channel: this._stringValue("stream_channel", this.config.stream_channel ?? this.config.stream_profile ?? "auto"),
-      controls_mode: this._stringValue("controls_mode", this.config.controls_mode || "always"),
+      controls_mode: ptzMode === "hidden" ? this.config.controls_mode || "always" : ptzMode,
       card_mode: this._stringValue("card_mode", this.config.card_mode || "full"),
       mini_camera_cycle_seconds: this._numberValue("mini_camera_cycle_seconds", Number(this.config.mini_camera_cycle_seconds ?? 60), { min: 5, max: 3600 }),
       accent_color: this._stringValue("accent_color", this.config.accent_color || "#03a9f4"),
@@ -8389,7 +8403,7 @@ class HikvisionPTZCardEditor extends HTMLElement {
       show_stream_info: this._checkedValue("show_stream_info", this.config.show_stream_info !== false),
       show_stream_mode_info: this._checkedValue("show_stream_mode_info", this.config.show_stream_mode_info !== false),
       show_alarm_dashboard: this._checkedValue("show_alarm_dashboard", this.config.show_alarm_dashboard !== false),
-      show_controls: this._checkedValue("show_controls", this.config.show_controls !== false),
+      show_controls: ptzMode !== "hidden",
       show_dvr_info: this._checkedValue("show_dvr_info", this.config.show_dvr_info !== false),
       show_storage_info: this._checkedValue("show_storage_info", this.config.show_storage_info !== false),
       show_position_info: this._checkedValue("show_position_info", this.config.show_position_info !== false),
@@ -8410,7 +8424,12 @@ class HikvisionPTZCardEditor extends HTMLElement {
 
     // Commit only the edited setting. Keep custom YAML, aliases and nested options intact.
     const config = id ? { type: values.type, ...this.config } : values;
-    if (id) {
+    if (id === "controls_mode") {
+      // One selector edits the two existing YAML keys. Preserve the preferred
+      // opening mode while hidden and never write "hidden" as a controls_mode.
+      config.show_controls = values.show_controls;
+      if (values.show_controls) config.controls_mode = values.controls_mode;
+    } else if (id) {
       const axis = /^max_(pan|tilt|zoom)_steps$/.exec(id)?.[1];
       const key = axis ? "ptz_steps" : id === "debug_enabled" ? "debug" : id;
       const next = axis ? { ...this.config.ptz_steps, [axis]: values.ptz_steps[axis] } : values[key];

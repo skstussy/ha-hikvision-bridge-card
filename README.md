@@ -61,15 +61,18 @@ These legends help fuel development.
 
 This Lovelace card provides live viewing, PTZ controls, playback and recorder information for [HA Hikvision Bridge](https://github.com/skstussy/ha-hikvision-bridge). Install the card and integration separately.
 
-## 1.7.0b3 prerelease
+## 1.7.0b4 prerelease
 
 Routine Home Assistant updates now leave the camera player connected. Status changes can
 update the controls while you scroll through Audio, Alarms and other panels. This is a
-card-only update. See the [upgrade notes](RELEASE-1.7.0b3.md).
+card-only update. Discovered camera labels omit the trailing Info sensor suffix.
+See the [upgrade notes](RELEASE-1.7.0b4.md).
 
 ### Camera controls
 
-Mini cards have a persistent **PTZ** button on the live toolbar. Tap it to show or hide pan,
+In **General → PTZ controls**, select **Show PTZ button and open pad** or **Show PTZ button only**.
+Choosing either option also re-enables controls hidden in older configurations.
+Mini cards keep the **PTZ** button on the live toolbar. Tap it to show or hide pan,
 tilt, home and zoom. With `controls_mode: always` the pad starts open. With `controls_mode: toggle`
 it starts closed. Set `show_controls: false` to hide the button and pad.
 

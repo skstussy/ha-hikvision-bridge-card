@@ -58,6 +58,38 @@ test("a restored camera cannot keep a cached live view, and recovery rebuilds it
   assert.match(card.innerHTML,/hikvision-video-host/);
 });
 
+test("camera labels remove the Info sensor suffix in the picker, header, grid and mini card", () => {
+  const {card, states, render} = setup();
+  const sensor = states["sensor.a_camera_1_info"] = {state:"idle",
+    attributes:{entry_id:"A",channel:"1",friendly_name:"Front Yard Info"}};
+  states["camera.a_camera_2"] = {state:"idle",
+    attributes:{entry_id:"A",channel:"2",online:true,friendly_name:"Camera 01 INFO  "}};
+  assert.deepEqual(Array.from(card.cameras, c=>c.name),["Front Yard","Camera 01"]);
+  const full = render();
+  assert.match(full,/CH 01 · Front Yard"/);
+  assert.match(full,/>Front Yard<\/strong>/);
+  assert.doesNotMatch(full,/(Front Yard|Camera 01) info/i);
+  assert.doesNotMatch(card._renderGridView(),/(Front Yard|Camera 01) info/i);
+  card.setConfig({card_mode:"mini"});
+  const mini = render();
+  card._clearMiniCameraCycleTimer();
+  assert.match(mini,/01 · Front Yard/);
+  assert.doesNotMatch(mini,/(Front Yard|Camera 01) info/i);
+  assert.equal(sensor.attributes.friendly_name,"Front Yard Info");
+});
+
+test("name cleanup keeps internal Info, longer words and explicit YAML aliases", () => {
+  const {card, states} = setup({cameras:[{channel:"1",name:"Visitor Info"}]});
+  assert.equal(card.selectedCamera.name,"Visitor Info");
+  assert.equal(card._cameraLabel("Info Desk Info"),"Info Desk");
+  assert.equal(card._cameraLabel("Info Desk"),"Info Desk");
+  assert.equal(card._cameraLabel("CamInfo"),"CamInfo");
+  assert.equal(card._cameraLabel("Court Yard Court Yard Info"),"Court Yard");
+  states["camera.missing"]={state:"unavailable",attributes:{
+    entry_id:"A",channel:"2",friendly_name:"Back Yard Info",restored:true}};
+  assert.equal(card._unavailableCameras()[0].name,"Back Yard");
+});
+
 test("full defaults to standard and inherits the dashboard, with escaped camera labels", () => {
   const {card,render} = setup();
   const html = render();
@@ -167,6 +199,29 @@ test("changing layout in the editor preserves aliases, manual cameras and nested
   const plain = JSON.parse(JSON.stringify(events));
   assert.deepEqual(plain[0], {...original,layout:"expanded"});
   assert.deepEqual(plain[1], {...plain[0],ptz_steps:{tilt:7,pan:8}});
+});
+
+test("one PTZ selector reflects legacy hidden controls and re-enables the mini button", () => {
+  const original = {type:"custom:ha-hikvision-bridge-card",card_mode:"mini",
+    show_controls:false,controls_mode:"toggle",stream_channel:"sub",custom_key:"kept"};
+  const {card, editor, events, render} = setup(original);
+  editor.setConfig(original);
+  assert.match(editor.innerHTML,/value="hidden" selected/);
+  assert.doesNotMatch(editor.innerHTML,/id="show_controls"/);
+  const choice = {value:"toggle"};
+  editor.querySelector = id => id === "#controls_mode" ? choice : null;
+  editor._valueChanged("controls_mode");
+  assert.deepEqual(JSON.parse(JSON.stringify(events[0])),{...original,show_controls:true});
+  card.setConfig(events[0]);
+  assert.match(render(),/hik-video-media-overlay has-ptz/);
+  assert.match(render(),/id="hik-mini-ptz"[^>]+aria-expanded="false"/);
+  choice.value="always";
+  editor._valueChanged("controls_mode");
+  card.setConfig(events[1]);
+  assert.match(render(),/id="hik-mini-ptz"[^>]+aria-expanded="true"/);
+  choice.value="hidden";
+  editor._valueChanged("controls_mode");
+  assert.deepEqual(JSON.parse(JSON.stringify(events[2])),{...original,controls_mode:"always"});
 });
 
 test("mini starts with visible PTZ and zoom without hover", () => {
