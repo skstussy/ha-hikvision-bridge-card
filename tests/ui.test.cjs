@@ -230,6 +230,35 @@ test("Simultaneous sound events keep separate grid captions and clean up late su
   assert.equal(subscriptions,1);
 });
 
+test("Sentinel selection scopes start and update commands to one recorder", async () => {
+  const {card,states,calls,render}=setup();
+  card._videoAccessoryPanel="audio_console";
+  const status={entry_id:"A",channel:"1",bridge_role:"audio_native_stream_status",
+    sentinel_enabled:true,sentinel_total:1,sentinel_listening:["2"],sentinel_missing:[],
+    sentinel_available:["1","2"],sentinel_channels:["2"]};
+  status.sentinel_diagnostics={windows:32,analysed:31,timing_samples:31,model_ms:17.2,executor_wait_ms:1.1,resume_ms:2.5};
+  states["sensor.stream"]={state:"idle",attributes:status};
+  const html=render();
+  assert.match(html,/31 \/ 32/);
+  assert.match(html,/17.2 ms/);
+  assert.match(html,/id="hc-mic-edit"/);
+  assert.match(html,/1 of 1 listening/);
+  assert.match(html,/Excluded/);
+  assert.match(html,/id="hik-sentinel-stream-toggle"/);
+  await card._callAudioSentinelService("audio_sentinel",{enabled:true,channels:["2"]});
+  await card._callAudioSentinelService("audio_sentinel",{enabled:true,channels:"all"});
+  assert.deepEqual(calls,[
+    {service:"audio_sentinel",entry_id:"A",enabled:true,channels:["2"]},
+    {service:"audio_sentinel",entry_id:"A",enabled:true,channels:"all"}
+  ]);
+  status.sentinel_enabled=false;
+  assert.match(render(),/Enable selected cameras/);
+  assert.doesNotMatch(render(),/class="hc-processing/);
+  delete status.sentinel_available;
+  delete status.sentinel_channels;
+  assert.doesNotMatch(render(),/id="hc-mic-edit"/);
+});
+
 test("Audio Sentinel targets only the selected recorder and discloses partial coverage", async () => {
   const {card,states,calls,render}=setup();
   card._videoAccessoryPanel="audio_console";

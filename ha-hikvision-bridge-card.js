@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b6";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b7";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -5244,7 +5244,8 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
     const payload = { ...data, ...this._channelTarget(cam) };
     if (service === "audio_sentinel") {
       return this._hass.callService("ha_hikvision_bridge", service, {
-        entry_id:payload.entry_id, enabled:data.enabled === true
+        entry_id:payload.entry_id, enabled:data.enabled === true,
+        ...(data.channels == null ? {} : {channels:data.channels})
       });
     }
     if (service === "audio_capture_clip") {
@@ -5323,7 +5324,8 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
       const last = status.sentinel_last;
       for (const target of cameras) {
         if (target.entry_id !== source.entry_id) continue;
-        if (!status.sentinel_enabled) this._sounds?.delete(this._cameraKey(target));
+        if (!status.sentinel_enabled || (Array.isArray(status.sentinel_channels) &&
+            !status.sentinel_channels.includes(String(target.channel)))) this._sounds?.delete(this._cameraKey(target));
         else if (last && String(last.channel) === String(target.channel))
           this._rememberSound(target, last, Number(last.timestamp)*1000);
       }
@@ -5351,7 +5353,8 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
     const selected = this.selectedCamera;
     if (!selected?.entry_id) return "";
     const listening = new Set(channels.map(String));
-    const inputs = new Map([...listening,...missing.map(String)].map(ch => [ch,{}]));
+    const available = Array.isArray(status.sentinel_available) ? status.sentinel_available.map(String) : [];
+    const inputs = new Map([...available,...listening,...missing.map(String)].map(ch => [ch,{}]));
     this.cameras.forEach((camera,index) => {
       if (camera.entry_id !== selected.entry_id) return;
       const ch = String(camera.channel);
@@ -5381,11 +5384,12 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
       const last = Date.parse(source?.attributes?.native_stream_last_audio);
       const started = Date.parse(source?.attributes?.native_stream_started_at);
       const stale = Number.isFinite(last) && (last < started || Math.abs(Date.now()-last) >= 15000);
-      const ready = listening.has(ch) && source?.state === "running" && !stale && source.attributes?.enabled !== false;
+      const included = !Array.isArray(status.sentinel_channels) || status.sentinel_channels.map(String).includes(ch);
+      const ready = included && status.sentinel_enabled && listening.has(ch) && source?.state === "running" && !stale && source.attributes?.enabled !== false;
       if (ready && Number.isFinite(last)) expiry = Math.min(expiry,last+15000);
       const level = ready ? percent(row.audio_level) : null;
       const peak = ready ? percent(row.audio_peak) : null;
-      const state = !status.sentinel_enabled ? "Off" : source?.state === "error" ? "Stream error" :
+      const state = !included ? "Excluded" : !status.sentinel_enabled ? "Off" : source?.state === "error" ? "Stream error" :
         !source || source.state === "unavailable" ? "Unavailable" : stale ? "No recent audio" :
         !ready ? "Waiting" : level == null ? "Level unavailable" : "Listening";
       const name = this.escapeHtml(camera?.name || `Camera ${ch}`);
@@ -5394,7 +5398,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
           title="${camera ? "View" : "Video unavailable ·"} ${name}">
         <span class="hc-mic-title"><b>${this.escapeHtml(ch.padStart(2,"0"))}</b> ${name}</span>
         <span class="hc-meter" aria-hidden="true" style="--level:${level ?? 0}%">${peak == null ? "" : `<i style="left:${peak}%"></i>`}</span>
-        <span class="hc-mic-readout"><span class="${!status.sentinel_enabled ? "hc-secondary" : ready ? "hc-good" : "hc-warn"}">${state}</span>
+        <span class="hc-mic-readout"><span class="${!status.sentinel_enabled || !included ? "hc-secondary" : ready ? "hc-good" : "hc-warn"}">${state}</span>
           <strong>${level == null ? "—" : level+"%"}</strong></span>
       </button>`;
     });
@@ -5404,13 +5408,106 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
     return `<div class="hc-mics" role="group" aria-label="Microphone levels">${rows.join("")}</div>`;
   }
 
+  _renderMicPicker(draft, active) {
+    const names = new Map(this.cameras.filter(cam => cam.entry_id === draft.entry)
+      .map(cam => [String(cam.channel),cam.name]));
+    const count = draft.all ? draft.available.length : draft.channels.size;
+    return `<fieldset class="hc-mic-picker" ${draft.saving ? "disabled" : ""}>
+      <legend>Choose microphones</legend>
+      <div class="hc-row">
+        <label><input type="checkbox" id="hc-mic-all" ${draft.all ? "checked" : ""}>All cameras, including new ones</label>
+        <button class="hc-action" type="button" id="hc-mic-clear">Clear selection</button>
+      </div>
+      <div class="hc-mics">${draft.available.map((ch,i) =>
+        `<label class="hc-mic-choice"><input type="checkbox" id="hc-mic-choice-${i}" data-mic-channel="${this.escapeHtml(ch)}"
+          ${draft.all || draft.channels.has(ch) ? "checked" : ""}>
+          <span>${this.escapeHtml(ch.padStart(2,"0"))} · ${this.escapeHtml(names.get(ch) || "Camera")}</span></label>`).join("")}</div>
+      <div class="hc-secondary">Only checked channels will be monitored by Sentinel. Individual audio sessions stay independent.</div>
+      ${draft.error ? '<div role="alert" class="hc-warn">Could not save. Check administrator access and available channels.</div>' : ""}
+      <div class="hc-row"><strong role="status">${count} of ${draft.available.length} selected</strong>
+        <div class="hc-pair">
+          <button type="button" class="hc-action" id="hc-mic-cancel">Cancel</button>
+          <button type="button" class="hc-action hc-primary" id="hc-mic-apply" ${count ? "" : "disabled"}>
+            ${draft.saving ? "Saving…" : active ? "Apply selection" : "Start monitoring"}</button>
+        </div>
+      </div>
+    </fieldset>`;
+  }
+
+  _bindMicPicker(status) {
+    this.querySelector("#hc-mic-edit")?.addEventListener("click", () => {
+      const available = [...new Set(status.sentinel_available.map(String))]
+        .sort((a,b) => a.localeCompare(b,undefined,{numeric:true}));
+      const all = status.sentinel_channels === "all";
+      this._micDraft = {entry:this.selectedCamera.entry_id, available, all,
+        channels:new Set(all ? available : available.filter(ch => status.sentinel_channels.map(String).includes(ch)))};
+      this.render();
+      this.querySelector("#hc-mic-all")?.focus({preventScroll:true});
+    });
+    const draft = this._micDraft;
+    if (!draft || draft.saving) return;
+    this.querySelector("#hc-mic-all")?.addEventListener("change", e => {
+      draft.all = e.target.checked;
+      draft.channels = new Set(draft.all ? draft.available : []);
+      this.render();
+    });
+    this.querySelector("#hc-mic-clear")?.addEventListener("click", () => {
+      draft.all = false;
+      draft.channels.clear();
+      this.render();
+    });
+    this.querySelectorAll("[data-mic-channel]").forEach(box => box.onchange = () => {
+      draft.all = false;
+      if (box.checked) draft.channels.add(box.dataset.micChannel);
+      else draft.channels.delete(box.dataset.micChannel);
+      this.render();
+    });
+    this.querySelector("#hc-mic-cancel")?.addEventListener("click", () => {
+      this._micDraft = null;
+      this.render();
+      this.querySelector("#hc-mic-edit")?.focus({preventScroll:true});
+    });
+    this.querySelector("#hc-mic-apply")?.addEventListener("click", async () => {
+      if (draft.saving || draft !== this._micDraft || draft.entry !== this.selectedCamera?.entry_id ||
+          (!draft.all && !draft.channels.size)) return;
+      draft.saving = true;
+      draft.error = false;
+      const request = this._callAudioSentinelService("audio_sentinel", {
+        enabled:true, channels:draft.all ? "all" : [...draft.channels]
+      });
+      this.render();
+      try {
+        await request;
+      } catch {
+        draft.error = true;
+      }
+      if (draft !== this._micDraft) return;
+      draft.saving = false;
+      if (!draft.error) this._micDraft = null;
+      this.render();
+      this.querySelector("#hc-mic-edit")?.focus({preventScroll:true});
+    });
+  }
+
   _renderRecorderAudio(status) {
     if (typeof status?.sentinel_enabled !== "boolean") return "";
     const active = status.sentinel_enabled;
+    const selectable = Array.isArray(status.sentinel_available) &&
+      (Array.isArray(status.sentinel_channels) || status.sentinel_channels === "all");
+    const subset = Array.isArray(status.sentinel_channels);
+    const draft = selectable && this._micDraft?.entry === this.selectedCamera?.entry_id ? this._micDraft : null;
     const channels = Array.isArray(status.sentinel_listening) ? status.sentinel_listening : [];
     const missing = Array.isArray(status.sentinel_missing) ? status.sentinel_missing : [];
     const last = status.sentinel_last || {};
     const total = Number(status.sentinel_total || 0);
+    const stats = status.sentinel_diagnostics;
+    const timings = active && stats?.timing_samples > 0 ? `
+      <div class="hc-processing hc-secondary" aria-label="Sentinel processing times">
+        <span>Analysed <b>${Number(stats.analysed)} / ${Number(stats.windows)}</b></span>
+        <span>Model <b>${Number(stats.model_ms)} ms</b></span>
+        <span>Worker wait <b>${Number(stats.executor_wait_ms)} ms</b></span>
+        <span>Resume delay <b>${Number(stats.resume_ms)} ms</b></span>
+      </div>` : "";
     const problem = status.sentinel_status === "model_error" || status.sentinel_status === "retrying";
     const title = !active ? "Off" : status.sentinel_status === "loading" ? "Loading sound model…" :
       status.sentinel_status === "model_error" ? "Model unavailable · retrying" :
@@ -5423,17 +5520,22 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
       <div class="hc-row">
         <div class="hc-pair hc-sentinel-title"><ha-icon icon="mdi:waveform"></ha-icon><strong>Audio Sentinel</strong>
           <span role="status" class="hc-state ${problem || (active && missing.length) ? "hc-warn" : active ? "hc-good" : "hc-secondary"}">${title}</span></div>
+        ${draft ? "" : `<div class="hc-pair">
+        ${selectable ? '<button type="button" class="hc-action" id="hc-mic-edit">Choose cameras</button>' : ""}
         <button type="button" class="hc-action ${active ? "" : "hc-primary"}" id="hc-sentinel-all" data-enabled="${active}">
           <ha-icon icon="mdi:${active ? "stop-circle-outline" : "waveform"}"></ha-icon>
-          <span>${active ? "Stop Audio Sentinel" : "Enable for all cameras"}</span></button>
+          <span>${active ? "Stop Audio Sentinel" : subset ? "Enable selected cameras" : "Enable for all cameras"}</span></button>
+        </div>`}
       </div>
+      ${draft ? this._renderMicPicker(draft,active) : `
       <div class="hc-row hc-secondary">
-        <span>${active ? "Select a microphone to view its camera. The marker shows peak level." :
-          "Listen to all cameras on this recorder, even with the dashboard closed. Downloads a 15 MB model once. Audio stays local."}</span>
+        <span>${subset ? `${status.sentinel_channels.length} selected · ` : ""}${active ? "Select a microphone to view its camera. The marker shows peak level." :
+          "Monitoring continues with the dashboard closed. Downloads a 15 MB model once. Audio stays local."}</span>
         ${active && missing.length ? `<span class="hc-warn">Waiting for ${missing.length === 1 ? "channel" : "channels"} ${this.escapeHtml(missing.join(", "))}</span>` : ""}
       </div>
-      ${this._microphones(status, channels, missing)}
-      ${active && status.sentinel_dropped > 0 ? `<div class="hc-warn">Skipped audio windows · ${Number(status.sentinel_dropped)}</div>` : ""}
+      ${this._microphones(status, channels, missing)}`}
+      ${active && status.sentinel_dropped > 0 ? `<div class="hc-warn">Skipped audio windows since start · ${Number(status.sentinel_dropped)}</div>` : ""}
+      ${timings}
       ${active || event ? `<div class="hc-row hc-heard"><span class="hc-pair"><ha-icon icon="mdi:waveform"></ha-icon>
         <span class="hc-secondary">Last detection</span><strong>${this.escapeHtml(event || "No sounds detected yet")}</strong></span>
         <span class="hc-secondary">${this.escapeHtml(time)}</span></div>` : ""}
@@ -5546,7 +5648,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
   const speakerPeak = Math.round((this._audioMeterPeak || 0) * 100);
   const sentinel = this._getAudioSentinelState(refs);
   const recorderAudio = this.getEntity(refs.audioStreamStatus)?.attributes;
-  const managed = recorderAudio?.sentinel_enabled === true;
+  const managed = recorderAudio?.sentinel_enabled === true && (!Array.isArray(recorderAudio.sentinel_channels) ||
+    recorderAudio.sentinel_channels.map(String).includes(String(this.selectedCamera?.channel)));
   if (showMonitor && sentinel.receiving && this.isConnected) {
     // A stalled stream may have no further state changes to trigger a render.
     this._audioFreshnessTimer = window.setTimeout(() => {
@@ -6397,6 +6500,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     }
     const cam = this.selectedCamera;
     const refs = cam ? this.refsForChannel(cam) : {};
+    if (this._micDraft && (this._videoAccessoryPanel !== "audio_console" || this._micDraft.entry !== cam?.entry_id ||
+        this.config.show_audio_sentinel === false || this._isMiniCardMode())) this._micDraft = null;
     this._syncSounds(cameras, cam, refs);
     if (!cam) {
       this._renderedView = null;
@@ -7495,6 +7600,14 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-shell .hc-sentinel .hc-good { color:var(--hc-ok); }
           .hc-shell .hc-sentinel .hc-warn { color:var(--hc-warning); }
           .hc-mics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,162px),1fr)); gap:8px; }
+          .hc-mic-picker { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; padding:0; margin:0; border:0; }
+          .hc-mic-picker legend { font-weight:650; padding:0 0 8px; }
+          .hc-mic-picker label { display:flex; align-items:center; min-height:44px; gap:8px; cursor:pointer; }
+          .hc-processing { display:flex; flex-wrap:wrap; gap:6px 18px; font-variant-numeric:tabular-nums; }
+          .hc-processing b { color:var(--hc-ink); }
+          .hc-mic-picker input[type=checkbox] { width:19px; height:19px; flex:none; }
+          .hc-mic-choice { padding:10px; border:1px solid var(--hc-line); border-radius:12px; background:var(--hc-layer); }
+          .hc-mic-choice:has(:checked) { background:var(--hc-tint); border-color:var(--hik-accent); }
           .hc-shell .hc-sentinel .hc-mic { display:grid; grid-template-columns:minmax(0,1fr); gap:10px;
             text-align:left; padding:12px; min-width:0; font-size:14px; align-content:space-between; color:var(--hc-ink); }
           .hc-shell .hc-mic[aria-pressed="true"] { border-color:var(--hik-accent); background:var(--hc-tint); }
@@ -8008,6 +8121,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     this.querySelector("#hik-sentinel-profile")?.addEventListener("change", ev => {
       this._audioProfile = {key:this._selectedKey, value:ev.target.value};
     });
+    this._bindMicPicker(this.getEntity(refs.audioStreamStatus)?.attributes);
     this.querySelector("#hc-sentinel-all")?.addEventListener("click", ev => {
       ev.currentTarget.disabled = true;
       this._runAudioAction("audio_sentinel", {enabled:ev.currentTarget.dataset.enabled !== "true"});

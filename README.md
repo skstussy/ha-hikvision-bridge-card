@@ -61,7 +61,9 @@ These legends help fuel development.
 
 This Lovelace card provides live viewing, PTZ controls, playback and recorder information for [HA Hikvision Bridge](https://github.com/skstussy/ha-hikvision-bridge). Install the card and integration separately.
 
-## 1.7.0b6 prerelease
+## 1.7.0b7 prerelease
+
+With HA Hikvision Bridge 1.2.0b4, open **Sentinel → Choose cameras** to select microphones and view processing times. The saved selection applies only to that recorder.
 
 Use the four-square button between the camera arrows to open the grid. Select
 a tile and press the same button again to return to that camera. Mini cards
@@ -69,7 +71,7 @@ wrap the camera buttons into rows. Full and mini views share the in-video PTZ pa
 Speed and extra controls stay below the full player.
 
 Open **Sentinel** on the full card to view microphone levels and the latest
-detection. See the [upgrade notes](RELEASE-1.7.0b6.md).
+detection. See the [upgrade notes](RELEASE-1.7.0b7.md).
 
 Routine Home Assistant updates now leave the camera player connected. Status changes can
 update the controls while you scroll through Audio, Alarms and other panels.
@@ -194,6 +196,8 @@ Open **Alarms** on a full card. **Connected** describes the recorder event strea
 With Bridge 1.2.0b2, **Messages received** counts parsed notifications. **Events applied** counts recognized reports assigned to alarm states. Counters reset on reconnect. To verify live delivery, compare a recent event in the recorder log with the card's last event type, channel and time. No manual triggering is required.
 
 ### Verify Audio Sentinel
+
+With a bridge that supports channel selection, open **Sentinel → Choose cameras**. Clear the selection and check the cameras you want. Choose **Start monitoring** or **Apply selection**. The listening count covers only selected channels. Use **All cameras, including new ones** to include future cameras automatically. Stop and restart monitoring to reuse the last selection. Individually started streams remain independent. Older bridges keep their existing all-camera switch.
 
 With bridge 1.2.0b3, open **Sentinel → Enable for all cameras** to monitor the selected recorder. Each microphone shows its input level, peak marker and status. Select a microphone to view its camera. Confirmed sounds appear briefly on the matching live feed, including in mini and grid views. The speaker can stay muted. Monitoring is opt-in and continues when you close the dashboard.
 

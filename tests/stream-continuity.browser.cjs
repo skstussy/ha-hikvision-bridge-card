@@ -171,6 +171,29 @@ async function main() {
     await page.click("#hik-overlay-cycle-next");
     await page.waitForSelector('#hikvision-video-host test-player[data-camera="camera.demo_camera_1"]',{state:"attached"});
     console.log("Sentinel shortcut, channel selection, meter update, caption expiry and player continuity passed");
+    await page.evaluate(()=>{
+      Object.assign(states["sensor.audio"].attributes,{sentinel_channels:"all",
+        sentinel_available:["1","2","3","4","5","6","7","8"]});
+      update();
+      window.selections=[];
+      card._hass.callService=async(d,s,payload)=>selections.push(payload);
+    });
+    await page.click("#hc-audio");
+    await page.click("#hc-mic-edit");
+    await page.click("#hc-mic-clear");
+    assert.ok(await page.locator("#hc-mic-apply").isDisabled());
+    await page.click("#hc-mic-choice-0");
+    await page.click("#hc-mic-choice-7");
+    await page.evaluate(()=>card.render());
+    assert.equal(await page.locator(".hc-mic-choice input:checked").count(),2);
+    await page.click("#hc-mic-apply");
+    assert.deepEqual(await page.evaluate(()=>selections),[{entry_id:"demo",enabled:true,channels:["1","8"]}]);
+    await page.click("#hc-mic-edit");
+    await page.click("#hc-mic-clear");
+    await page.click("#hc-mic-cancel");
+    assert.equal(await page.evaluate(()=>selections.length),1);
+    await page.click("#hc-audio");
+    console.log("Sentinel picker saves selected channels, blocks empty lists and cancels without changes");
     const mini = await page.evaluate(async () => {
       card.setConfig({card_mode:"mini",controls_mode:"toggle"});
       update();
