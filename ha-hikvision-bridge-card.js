@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b4";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b5";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -270,6 +270,7 @@ _pushDebugEntry(entry) {
 
   disconnectedCallback() {
     this._renderedView = null;
+    window.clearTimeout(this._playbackWatch);
     window.clearTimeout(this._audioFreshnessTimer);
     this._debugOverlayOpen = false;
     this._releaseDebug();
@@ -3805,7 +3806,7 @@ async startPlayback(timestamp = null, legacyStep = false) {
   const requested = this.formatDateTimeLocal(instant);
   // Keep browser-local text in the editor and preserve the instant across time zones.
   const wireTime = legacyStep ? requested : instant.toISOString();
-  const token = state.seekToken = { settled: false, confirmed: "" };
+  const token = state.seekToken = { settled: false, confirmed: "", sent:Date.now() };
   state.currentTime = requested;
   state.pendingTime = requested;
   state.paused = false;
@@ -5221,6 +5222,11 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
     const cam = this.selectedCamera;
     if (!cam) return;
     const payload = { ...data, ...this._channelTarget(cam) };
+    if (service === "audio_sentinel") {
+      return this._hass.callService("ha_hikvision_bridge", service, {
+        entry_id:payload.entry_id, enabled:data.enabled === true
+      });
+    }
     if (service === "audio_capture_clip") {
       const result = await this._hass.callService("ha_hikvision_bridge", service, payload, undefined, false, true);
       return result?.response ?? result;
@@ -5244,6 +5250,32 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
       request.text = "Clip summary unavailable. Check administrator access and the recorder connection.";
     }
     if (this._clipSummary === request && this._selectedKey === key) this.render();
+  }
+
+  _renderRecorderAudio(status) {
+    if (typeof status?.sentinel_enabled !== "boolean") return "";
+    const active = status.sentinel_enabled;
+    const channels = Array.isArray(status.sentinel_listening) ? status.sentinel_listening : [];
+    const missing = Array.isArray(status.sentinel_missing) ? status.sentinel_missing : [];
+    const last = status.sentinel_last || {};
+    const total = Number(status.sentinel_total || 0);
+    const problem = status.sentinel_status === "model_error" || status.sentinel_status === "retrying";
+    const title = !active ? "Off" : status.sentinel_status === "loading" ? "Loading sound model…" :
+      status.sentinel_status === "model_error" ? "Model unavailable · retrying" :
+      problem ? "Retrying analysis" : `${channels.length} of ${total} listening`;
+    const event = last.label ? `CH ${last.channel} · ${String(last.label).replaceAll("_"," ")} · ${Math.round(last.confidence*100)}% · ${this.formatDateTimeLocal(Number(last.timestamp)*1000).replace("T"," ")}` : "";
+    return `<section class="hc-sentinel hc-sheet" aria-label="Recorder Audio Sentinel">
+      <div class="hc-row"><strong>Audio Sentinel · All cameras</strong>
+        <span role="status" class="${problem || missing.length ? "hc-warn" : active ? "hc-good" : "hc-secondary"}">${title}</span></div>
+      <div class="hc-secondary">${active ? "Local sound recognition · Home Assistant events enabled" :
+        "Listen to all cameras on this recorder, even with the dashboard closed. Downloads a 15 MB model once. Audio stays local."}</div>
+      ${active && missing.length ? `<div class="hc-warn">Waiting for ${missing.length === 1 ? "channel" : "channels"} ${this.escapeHtml(missing.join(", "))}</div>` : ""}
+      ${active && status.sentinel_dropped > 0 ? `<div class="hc-warn">Skipped audio windows · ${Number(status.sentinel_dropped)}</div>` : ""}
+      ${event ? `<div>Last detection · ${this.escapeHtml(event)}</div>` : ""}
+      <button type="button" class="hc-action ${active ? "" : "hc-primary"}" id="hc-sentinel-all" data-enabled="${active}">
+        <ha-icon icon="mdi:${active ? "stop-circle-outline" : "waveform"}"></ha-icon>
+        <span>${active ? "Stop Audio Sentinel" : "Enable for all cameras"}</span></button>
+    </section>`;
   }
 
   async _runAudioAction(service, data = {}) {
@@ -5351,6 +5383,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
   const speakerPercent = Math.round((this._audioMeterLevel || 0) * 100);
   const speakerPeak = Math.round((this._audioMeterPeak || 0) * 100);
   const sentinel = this._getAudioSentinelState(refs);
+  const recorderAudio = this.getEntity(refs.audioStreamStatus)?.attributes;
+  const managed = recorderAudio?.sentinel_enabled === true;
   if (showMonitor && sentinel.receiving && this.isConnected) {
     // A stalled stream may have no further state changes to trigger a render.
     this._audioFreshnessTimer = window.setTimeout(() => {
@@ -5384,6 +5418,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           </div>
         </div>
         <div class="hik-storage-terminal-body hik-audio-terminal-body">
+          ${showMonitor ? this._renderRecorderAudio(recorderAudio) : ""}
           <div class="hik-storage-terminal-grid hik-audio-terminal-grid">
             ${showSpeaker ? `<div class="hik-storage-terminal-card hik-audio-terminal-card is-live">
               <div class="hik-storage-terminal-kicker">speaker output</div>
@@ -5415,7 +5450,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
             </div>` : ""}
 
             ${showMonitor ? `<div class="hik-storage-terminal-card hik-audio-terminal-card">
-              <div class="hik-storage-terminal-kicker">Audio monitoring</div>
+              <div class="hik-storage-terminal-kicker">Audio monitoring · Selected camera</div>
               ${this.buildMetaGrid([
                 ["Audio input", sentinel.inputStatus],
                 ["Profile", sentinel.streamProfile || "active"],
@@ -5428,9 +5463,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
               ${sentinel.streamError ? `<div class="hik-audio-note fill"><ha-icon icon="mdi:alert"></ha-icon><span>${this.escapeHtml(sentinel.streamError)}</span></div>` : ""}
               <div class="hik-audio-note">${sentinel.receiving ? `Input level ${levelPct}% · Peak ${peakPct}%` :
                 streamActive ? "Check that the selected stream has an audio track if samples do not arrive." :
-                "Start monitoring to read camera audio. The speaker can stay muted."}</div>
+                managed ? "Waiting for this camera’s audio stream." : "Start monitoring to read camera audio. The speaker can stay muted."}</div>
               <div class="hik-audio-terminal-actions-row">
-                <button type="button" class="hik-btn ${sentinel.streamStatus === "running" || sentinel.streamStatus === "starting" ? "warn" : ""}" id="hik-sentinel-stream-toggle">${sentinel.streamStatus === "running" || sentinel.streamStatus === "starting" ? "Stop monitoring" : "Start monitoring"}</button>
+                ${managed ? '<span class="hc-secondary">Managed by Audio Sentinel</span>' : `<button type="button" class="hik-btn ${streamActive ? "warn" : ""}" id="hik-sentinel-stream-toggle">${streamActive ? "Stop monitoring" : "Start monitoring"}</button>`}
                 <button type="button" class="hik-btn" id="hik-sentinel-recalibrate">Recalibrate</button>
                 <button type="button" class="hik-btn" id="hik-sentinel-capture-clip">Clip summary</button>
               </div>
@@ -5475,7 +5510,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
                 <input id="hik-sentinel-threshold" type="range" min="10" max="99" step="1" value="${thresholdPct}">
               </label>
               <div class="hik-audio-terminal-actions-row">
-                <button type="button" class="hik-btn" id="hik-sentinel-classifier-toggle">${sentinel.classifierEnabled ? "Disable classifier" : "Enable classifier"}</button>
+                ${managed ? "" : `<button type="button" class="hik-btn" id="hik-sentinel-classifier-toggle">${sentinel.classifierEnabled ? "Disable classifier" : "Enable classifier"}</button>`}
                 <button type="button" class="hik-btn" id="hik-sentinel-calibration-preset">${sentinel.calibrationProfile === "quiet" ? "Quiet preset" : sentinel.calibrationProfile === "noisy" ? "Noisy preset" : "Balanced preset"}</button>
               </div>
             </div>` : ""}
@@ -5639,7 +5674,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       return this._videoMount.promise;
     }
     this._cleanupVideoCard();
-    host.innerHTML = '<div class="hik-empty hc-loading" role="status">Connecting to camera…</div>';
+    host.innerHTML = `<div class="hik-empty hc-loading" role="status">${playbackMode ? "Loading recording…" : "Connecting to camera…"}</div>`;
     this._videoSignature = signature;
 
     const mount = this._videoMount = { signature, host };
@@ -5973,7 +6008,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       <ha-icon aria-hidden="true" icon="mdi:${icon}"></ha-icon>${options.iconOnly ? "" : `<span>${name}</span>`}</button>`;
   }
 
-  _renderControls(cam, speed, online, placement) {
+  _renderControls(cam, speed, online, placement, open = true) {
     const key = this._cameraKey(cam);
     const state = this.getPTZState(cam);
     const pending = !!this._refocus || !!this._pendingMoves.get(key)?.size;
@@ -5992,12 +6027,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       if (!Number.isInteger(id) || id < 1) return "";
       return `<button class="preset-btn" type="button" data-preset="${id}" ${locked ? "disabled" : ""}>${this.escapeHtml(item?.name || item?.label || `Preset ${id}`)}</button>`;
     }).join("");
-    return `<section class="hc-sheet hc-controls" aria-label="Camera controls">
-      <div class="hc-row"><strong>Camera controls</strong>
-       <span role="status" class="hc-secondary" data-hc-motion>${locked ? (online ? "Returning…" : "Offline") : pending ? "Moving…" :
-        uncertain ? "Check position" : this.config.show_position_info === false ? "" :
-        `Pan ${state.pan} · Tilt ${state.tilt} · Zoom ${state.zoom}`}</span></div>
-      <div class="hc-control-body speed-${this.escapeHtml(placement)}">
+    const pad = `<div class="hik-video-ptz-overlay hc-video-controls ${locked ? "is-disabled" : "is-ready"}" role="group" aria-label="PTZ video overlay" ${open ? "" : "hidden"}>
         <div class="hc-pad-wrap">
           <div class="hc-pad" role="group" aria-label="Pan and tilt">
             ${arrow("up",0,1)}${arrow("left",-1,0)}
@@ -6006,6 +6036,13 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           </div>
           <div class="hc-zoom">${lens("zoom",1,"Zoom in","plus")}<span>Zoom</span>${lens("zoom",-1,"Zoom out","minus")}</div>
         </div>
+      </div>`;
+    const settings = `<section class="hc-sheet hc-controls" aria-label="Camera controls">
+      <div class="hc-row"><strong>Camera controls</strong>
+       <span role="status" class="hc-secondary" data-hc-motion>${locked ? (online ? "Returning…" : "Offline") : pending ? "Moving…" :
+        uncertain ? "Check position" : this.config.show_position_info === false ? "" :
+        `Pan ${state.pan} · Tilt ${state.tilt} · Zoom ${state.zoom}`}</span></div>
+      <div class="hc-control-body speed-${this.escapeHtml(placement)}">
         <div class="hc-settings">
           <label class="hc-range"><span class="hc-row">Speed <output for="hik-speed">${speed}</output></span>
           <input type="range" id="hik-speed" min="1" max="100" value="${speed}"></label>
@@ -6023,6 +6060,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         </div>
       </details>
     </section>`;
+    return {pad, settings};
   }
 
   _setRecentTime(minutes) {
@@ -6033,6 +6071,50 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     state.currentTime = state.pendingTime = this.formatDateTimeLocal(instant);
     state.seekToken = null;
     this.render();
+  }
+
+  _recordingStatus(state, active, video = null) {
+    if (state.requestBusy) return state.returningLive ? "Returning to live…" :
+      active ? "Seeking…" : "Searching for recording…";
+    if (state.seekToken?.settled) return active ? "Seeking…" : "Waiting for recorder…";
+    if (!active) return "No recording playing";
+    if (state.paused) return "Paused";
+    if (!video) return "Loading recording…";
+    if (video.error) return "Recording unavailable";
+    if (video.ended) return "Recording ended";
+    if (video.seeking) return "Seeking…";
+    if (video.readyState < 2 || !video.videoWidth) return "Buffering…";
+    if (video.paused) return "Paused";
+    return video.readyState >= 3 ? "Playing recording" : "Buffering…";
+  }
+
+  _watchRecording(state, active) {
+    window.clearTimeout(this._playbackWatch);
+    if (!this.isConnected || this._gridMode || !(active || state.seekToken || state.requestBusy)) return;
+    const key = this._selectedKey;
+    const start = this._playbackTickerText().replace("T"," ");
+    const refresh = () => {
+      if (!this.isConnected || this._selectedKey !== key || this._gridMode) return;
+      const host = this.querySelector("#hikvision-video-host");
+      if (!host) return;
+      if (state.seekToken?.settled && Date.now() - state.seekToken.sent > 15000) {
+        state.seekToken = null;
+        state.requestError = "The recorder did not confirm that time. Try a different start time.";
+        this.render();
+        return;
+      }
+      const video = active ? this._findNestedSelector(host,"video") : null;
+      let text = this._recordingStatus(state,active,video);
+      if (active && !video && host.querySelector("[data-video-retry]")) text = "Recording unavailable";
+      const set = (selector,value) => {
+        const el = this.querySelector(selector);
+        if (el && el.textContent !== value) el.textContent = value;
+      };
+      set("[data-playback-status]",text);
+      if (active) set(".hc-feed.recorded",text + (start ? " · Start " + start : ""));
+      if (!state.paused) this._playbackWatch = window.setTimeout(refresh,500);
+    };
+    refresh();
   }
 
   _renderRecording(attrs, state, choices, active) {
@@ -6048,11 +6130,13 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const action = (...args) => this._uiButton(...args);
     return `<section class="hc-sheet hc-play" aria-label="Playback controls">
       <div class="hc-row"><strong>Playback</strong>
-        <span role="status" class="hc-secondary">${busy ? "Searching…" : active ? state.paused ? "Paused" : "Playing" : "Select a time"}</span></div>
+        <span role="status" class="hc-play-status" data-playback-status>${this._recordingStatus(state,active)}</span></div>
+      ${!active && !busy && !state.seekToken ? `<div class="hc-secondary">Choose a start time or a recent shortcut, then press Play. The camera stays in live mode until the recorder confirms a recording.</div>` : ""}
+      ${state.pendingTime && (busy || state.seekToken || active) ? `<div class="hc-secondary">${busy || state.seekToken ? "Requested" : "Selected"} · ${this.escapeHtml(state.pendingTime.replace("T"," "))}</div>` : ""}
       ${error ? `<div role="alert" class="hc-warning">${this.escapeHtml(String(error))}</div>` : ""}
       ${timeline ? `<div class="hc-range">
         <label class="hc-row" for="hc-timeline">Recording window <output for="hc-timeline">${clock(cursor)}</output></label>
-        <input type="range" id="hc-timeline" min="${start}" max="${end-1000}" step="1000" value="${cursor}" aria-valuetext="${clock(cursor)}">
+        <input type="range" id="hc-timeline" min="${start}" max="${end-1000}" step="1000" value="${cursor}" aria-valuetext="${clock(cursor)}" ${busy ? "disabled" : ""}>
         <div class="hc-row hc-secondary"><span>${clock(start)}</span><span>${clock(end)}</span></div>
       </div>` : ""}
       <div class="hc-recent" role="group" aria-label="Set start time">
@@ -6068,13 +6152,14 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         ${active ? state.paused ? action("hik-playback-resume-overlay","play","Resume",{disabled:busy}) : action("hik-playback-pause-overlay","pause","Pause",{disabled:busy}) : ""}
         ${action("hik-playback-forward-overlay","fast-forward","+"+jump,{disabled:busy})}
         ${action("hik-playback-start-overlay","play-circle-outline",active ? "Go to time" : "Play",{disabled:busy,style:active ? "" : "hc-primary"})}
-        ${action("hik-playback-stop-overlay","cctv","Return to live",{style:active ? "hc-primary" : ""})}
+        ${action("hik-playback-stop-overlay","cctv","Return to live",{style:active ? "hc-primary" : "",disabled:!active && !busy && !state.seekToken})}
       </div>
     </section>`;
   }
 
-  _runPlayback(action) {
+  _runPlayback(action, returningLive = false) {
     const state = this.getPlaybackState();
+    state.returningLive = returningLive;
     const request = state.requestBusy = Symbol("playback");
     state.requestError = "";
     let result;
@@ -6149,6 +6234,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const cam = this.selectedCamera;
     if (!cam) {
       this._renderedView = null;
+      window.clearTimeout(this._playbackWatch);
       this._releaseDebug();
       this.stopMove();
       this._cancelRefocus();
@@ -6302,6 +6388,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const showMiniActionBar = isMiniMode && !this._gridMode && !playbackActive && !this._playbackOverlayVisible;
     const miniPtz = showMiniActionBar && this.config.show_controls !== false;
     const miniPtzOpen = miniPtz && ptz && this._controlsVisible;
+    const controls = (isMiniMode ? miniPtz && ptz : pane === "ptz" && allowControls && !playbackActive && !this._gridMode)
+      ? this._renderControls(cam, speed, online, speedPlacement, !isMiniMode || miniPtzOpen) : null;
 
     const streamModeOverlayContent = this.config.show_stream_mode_info !== false && this._videoAccessoryPanel === "stream_mode" ? `
       <div class="hik-storage-terminal-overlay" role="dialog" aria-modal="false" aria-label="Stream mode info overlay">
@@ -7172,6 +7260,11 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-feed::before { content:""; display:inline-block; border-radius:100%; width:8px; height:8px; margin-right:6px; background:#ffbf51; }
           .hc-feed.live::before { background:#4de0a4; }
           .hc-feed.recorded::before { background:#82bcff; }
+          .hc-play-status { padding:6px 12px; border-radius:16px; font-weight:650;
+            background:color-mix(in srgb,var(--hik-accent) 13%,var(--hc-bg)); }
+          .hc-seeking { position:absolute; z-index:5; top:50%; left:50%; transform:translate(-50%,-50%);
+            border-radius:12px; background:rgba(8,16,24,.86); padding:12px 16px; color:white;
+            font-weight:600; pointer-events:none; text-align:center; width:max-content; max-width:90%; }
           .hc-media { bottom:8px; right:8px; gap:2px; }
           .hc-shell .hc-media .hc-action { color:white; background:transparent; border-color:transparent; }
           .hc-shell .hc-media input { width:min(20cqw,100px); }
@@ -7197,6 +7290,20 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-pad .hc-down { grid-column:2; }
           .hc-zoom { grid-template-columns:1fr; text-align:center; align-items:center; font-size:12px; }
           .hc-zoom span { padding-block:8px; }
+          .hc-shell .hik-video-block:has(.hc-video-controls) { min-height:222px; }
+          .hc-shell .hc-video-controls:not([hidden]) {
+            --hc-key:clamp(34px,9cqw,46px); inset:36px 12px 58px; z-index:5;
+            opacity:1; transform:none; display:flex; align-items:center; pointer-events:none; }
+          .hc-shell .is-mini .hc-video-controls:not([hidden]) { top:8px; }
+          .hc-shell .hc-video-controls .hc-pad-wrap { width:100%; justify-content:space-between; gap:4px; }
+          .hc-shell .hc-video-controls .hc-pad { grid-template-columns:repeat(3,var(--hc-key)); gap:3px; }
+          .hc-shell .hc-video-controls .hc-zoom { color:white; text-shadow:0 1px 4px black; }
+          .hc-shell .hc-video-controls .hc-zoom span { padding-block:4px; }
+          .hc-shell .hc-video-controls :is(.hc-pad,.hc-zoom) button {
+            display:grid; place-items:center; width:var(--hc-key); height:var(--hc-key);
+            min-width:0; min-height:0; padding:0; border-radius:50%; cursor:pointer; pointer-events:auto;
+            touch-action:none; color:white; background:rgba(8,16,24,.75); border:1px solid #ffffff47; }
+          .hc-shell .hc-video-controls button:not(:disabled):active { background:var(--hik-accent); }
           .hc-settings button,.hc-transport button { flex:1 0 auto; }
           .hc-range output { font-variant-numeric:tabular-nums; font-weight:650; }
           .hc-sheet summary { cursor:pointer; padding:12px 0; min-height:44px; border-top:1px solid var(--hc-line); }
@@ -7235,6 +7342,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-dock .hik-alarm-value.good,.hc-dock .is-clear { color:var(--hc-ok); }
           .hc-dock .hik-alarm-value.neutral { color:var(--hc-muted); }
           .hc-dock .hik-audio-terminal-shell { width:100%; margin:0; }
+          .hc-shell .hc-sentinel { display:grid; gap:8px; margin-bottom:12px; overflow-wrap:anywhere; }
+          .hc-sentinel .hc-action { justify-self:start; }
           .hc-dock .hik-storage-terminal-actions,.hc-dock .hik-alarm-terminal-actions { flex-wrap:wrap; }
           .hc-shell .hc-dock .hik-video-media-btn { box-shadow:none; }
           .hc-dock .hik-meta { grid-template-columns:repeat(auto-fit,minmax(min(100%,108px),1fr)); }
@@ -7356,44 +7465,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           ${showCameraChips ? this._renderCameraPicker(cameras, this._unavailableCameras()) : ""}
                 <div class="hik-video-block ${playbackActive ? "is-playback" : "is-live"} ${isMiniMode ? "is-mini" : ""}"${miniVideoBlockAttrs}>
                   ${this._gridMode ? this._renderGridView() : `<div id="hikvision-video-host"></div>`}
+                  ${controls ? controls.pad : ""}
                   ${isMiniMode ? `
-                  ${(!this._gridMode && !playbackActive && !this._playbackOverlayVisible && allowControls) ? `
-                    <div class="hik-video-ptz-overlay ${online && !this._returningHome ? "is-ready" : "is-disabled"}" role="group" aria-label="PTZ video overlay" ${miniPtzOpen ? "" : "hidden"}>
-                      <div class="hik-video-ptz-surface">
-                        <div class="hik-video-ptz-pad">
-                          <div></div>
-                          <button type="button" class="hik-video-ptz-btn ptz-btn up" data-pan="0" data-tilt="1" ${(!online || this._returningHome) ? 'disabled' : ''} aria-label="Move up" title="Move up">
-                            <ha-icon icon="mdi:chevron-up"></ha-icon>
-                          </button>
-                          <div></div>
-                          <button type="button" class="hik-video-ptz-btn ptz-btn left" data-pan="-1" data-tilt="0" ${(!online || this._returningHome) ? 'disabled' : ''} aria-label="Move left" title="Move left">
-                            <ha-icon icon="mdi:chevron-left"></ha-icon>
-                          </button>
-                          <button type="button" class="hik-video-ptz-btn center" id="hik-center-overlay" ${(!online || this._returningHome) ? 'disabled' : ''} aria-label="Return home" title="Return home">
-                            <span class="hik-video-ptz-center-core"></span>
-                            <ha-icon icon="mdi:crosshairs-gps"></ha-icon>
-                          </button>
-                          <button type="button" class="hik-video-ptz-btn ptz-btn right" data-pan="1" data-tilt="0" ${(!online || this._returningHome) ? 'disabled' : ''} aria-label="Move right" title="Move right">
-                            <ha-icon icon="mdi:chevron-right"></ha-icon>
-                          </button>
-                          <div></div>
-                          <button type="button" class="hik-video-ptz-btn ptz-btn down" data-pan="0" data-tilt="-1" ${(!online || this._returningHome) ? 'disabled' : ''} aria-label="Move down" title="Move down">
-                            <ha-icon icon="mdi:chevron-down"></ha-icon>
-                          </button>
-                          <div></div>
-                        </div>
-                        <div class="hik-video-zoom-rail">
-                          <button type="button" class="hik-video-zoom-btn lens-btn" data-service="zoom" data-direction="1" ${(!online || this._returningHome) ? 'disabled' : ''} aria-label="Zoom in" title="Zoom in">
-                            <ha-icon icon="mdi:magnify-plus"></ha-icon>
-                          </button>
-                          <div class="hik-video-zoom-track"><span></span></div>
-                          <button type="button" class="hik-video-zoom-btn lens-btn" data-service="zoom" data-direction="-1" ${(!online || this._returningHome) ? 'disabled' : ''} aria-label="Zoom out" title="Zoom out">
-                            <ha-icon icon="mdi:magnify-minus"></ha-icon>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ` : ""}
                   <div class="hik-video-media-overlay${miniPtz ? " has-ptz" : ""}">
                     ${miniPtz && !ptz ? `<div class="hc-mini-help" role="status" hidden>PTZ unavailable. ${this.escapeHtml(ptzUnsupportedReason || "The bridge has not confirmed PTZ support for this channel.")}</div>` : ""}
                     ${showMiniActionBar ? `
@@ -7420,9 +7493,12 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
                   </div>` : `
                   ${!this._gridMode ? `
                     <div class="hc-feed ${playbackActive ? "recorded" : online ? "live" : "offline"}">
-                      ${playbackActive ? `${playbackState.paused ? "Paused" : "Playback"} · Start ${this.escapeHtml(this._playbackTickerText().replace("T"," ") || "unknown")}` :
+                      ${playbackActive ? `${this._recordingStatus(playbackState,true)} · Start ${this.escapeHtml(this._playbackTickerText().replace("T"," ") || "unknown")}` :
                         !online ? "Offline" : streamMode === "snapshot" ? "Snapshot" : "Live"}
                     </div>` : ""}
+                  ${!this._gridMode && (playbackState.requestBusy || playbackState.seekToken?.settled) ? `
+                    <div class="hc-seeking" role="status">${this._recordingStatus(playbackState,playbackActive)}
+                      ${playbackState.pendingTime ? `<br>${this.escapeHtml(playbackState.pendingTime.replace("T"," "))}` : ""}</div>` : ""}
                   <div class="hc-media">
                     ${!this._gridMode ? `
                       ${action("hik-speaker-toggle-overlay",this._speakerEnabled ? "volume-high" : "volume-off",this._speakerEnabled ? "Mute" : "Unmute",{iconOnly:true,active:this._speakerEnabled})}
@@ -7449,7 +7525,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
             ${this.renderCapabilityBanner(camAttrs, storage, dvr)}
             ${pane === "more" && !playbackPanelSupported && this.config.show_playback_panel !== false ?
               `<div class="hc-secondary">Playback unavailable · ${this.escapeHtml(playbackCapability.reason)}</div>` : ""}
-            ${pane === "ptz" ? this._renderControls(cam,speed,online,speedPlacement) : ""}
+            ${pane === "ptz" && controls ? controls.settings : ""}
             ${pane === "playback" ? this._renderRecording(camAttrs,playbackState,playbackPresets,playbackActive) : ""}
             ${pane === "more" ? this._renderMore(versionInfo,dvr,storagePanelSupported,streamMode,streamProfile,playbackActive) : ""}
             ${this._videoAccessoryPanel && pane !== "more" ? `<section class="hc-dock">
@@ -7498,6 +7574,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       this._makePanelsExpandable();
     }
     this.renderVideo(refs.camera, streamMode, playbackActive, playbackIndicator.paused, camAttrs.playback_requested_time);
+    this._watchRecording(playbackState, playbackActive);
     this._syncMediaAudio();
     this._syncMiniCameraCycle({ playbackActive });
     if (unchanged) {
@@ -7740,6 +7817,10 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     this.querySelector("#hik-sentinel-profile")?.addEventListener("change", ev => {
       this._audioProfile = {key:this._selectedKey, value:ev.target.value};
     });
+    this.querySelector("#hc-sentinel-all")?.addEventListener("click", ev => {
+      ev.currentTarget.disabled = true;
+      this._runAudioAction("audio_sentinel", {enabled:ev.currentTarget.dataset.enabled !== "true"});
+    });
     this.querySelector("#hik-sentinel-stream-toggle")?.addEventListener("click", async (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -7978,7 +8059,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     this.querySelector("#hik-playback-stop-overlay")?.addEventListener("click", () => this._runPlayback(async () => {
       await this.stopPlayback();
       if (this.getPlaybackState() === playbackState) this._playbackOverlayVisible = false;
-    }));
+    }, true));
     this.querySelector("#hik-playback-pause-overlay")?.addEventListener("click", () => this.pausePlayback());
     this.querySelector("#hik-playback-resume-overlay")?.addEventListener("click", () => this._runPlayback(() => this.resumePlayback()));
     this._bindPlaybackSeekHold(this.querySelector("#hik-playback-back-overlay"), -1);

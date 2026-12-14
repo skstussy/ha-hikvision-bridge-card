@@ -61,12 +61,16 @@ These legends help fuel development.
 
 This Lovelace card provides live viewing, PTZ controls, playback and recorder information for [HA Hikvision Bridge](https://github.com/skstussy/ha-hikvision-bridge). Install the card and integration separately.
 
-## 1.7.0b4 prerelease
+## 1.7.0b5 prerelease
+
+Full and mini views share the in-video PTZ pad. Speed and extra controls stay below
+the full player. Playback reports the state of the video as the recorder responds.
+Use **More → Audio → Enable for all cameras** with bridge 1.2.0b3 to start local
+sound recognition. See the [upgrade notes](RELEASE-1.7.0b5.md).
 
 Routine Home Assistant updates now leave the camera player connected. Status changes can
-update the controls while you scroll through Audio, Alarms and other panels. This is a
-card-only update. Discovered camera labels omit the trailing Info sensor suffix.
-See the [upgrade notes](RELEASE-1.7.0b4.md).
+update the controls while you scroll through Audio, Alarms and other panels.
+Discovered camera labels omit the trailing Info sensor suffix.
 
 ### Camera controls
 

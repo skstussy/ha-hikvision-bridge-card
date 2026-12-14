@@ -90,6 +90,51 @@ test("name cleanup keeps internal Info, longer words and explicit YAML aliases",
   assert.equal(card._unavailableCameras()[0].name,"Back Yard");
 });
 
+test("the full PTZ pad shares the video surface and leaves secondary settings below", () => {
+  const {render}=setup();
+  const html=render();
+  const video=html.slice(html.indexOf('class="hik-video-block'),html.indexOf('class="hc-nav"'));
+  assert.match(video,/id="hc-pan-up"/);
+  assert.match(video,/aria-label="Zoom in"/);
+  assert.match(video,/id="hik-center-overlay"/);
+  const panel=html.slice(html.indexOf('aria-label="Camera controls"'));
+  assert.doesNotMatch(panel,/data-pan=|data-service="zoom"/);
+  assert.match(panel,/id="hik-speed"/);
+  assert.match(panel,/Focus and iris/);
+});
+
+test("playback distinguishes recording selection from actual decoded video", () => {
+  const {card,render}=setup();
+  card._playbackOverlayVisible=true;
+  assert.match(render(),/No recording playing/);
+  const status=(state,video)=>card._recordingStatus(state,true,video);
+  const video={readyState:4,videoWidth:800};
+  assert.equal(status({}),"Loading recording…");
+  assert.equal(status({requestBusy:true},video),"Seeking…");
+  assert.equal(status({paused:true},video),"Paused");
+  assert.equal(status({},video),"Playing recording");
+  assert.equal(status({},{...video,readyState:1}),"Buffering…");
+  assert.equal(status({},{...video,ended:true}),"Recording ended");
+  assert.equal(status({},{...video,error:{}}),"Recording unavailable");
+});
+
+test("Audio Sentinel targets only the selected recorder and discloses partial coverage", async () => {
+  const {card,states,calls,render}=setup();
+  card._videoAccessoryPanel="audio_console";
+  assert.doesNotMatch(render(),/id="hc-sentinel-all"/);
+  states["sensor.demo_audio"]={state:"running",attributes:{channel:"1",entry_id:"A",
+    bridge_role:"audio_native_stream_status",sentinel_enabled:true,sentinel_total:8,
+    sentinel_listening:["1","2","3","4","5","6","7"],sentinel_missing:["8"],
+    sentinel_last:{label:"birdsong",channel:"3",confidence:0.94,timestamp:1700000000}}};
+  const html=render();
+  assert.match(html,/7 of 8 listening/);
+  assert.match(html,/Waiting for channel 8/);
+  assert.match(html,/CH 3 · birdsong · 94%/);
+  assert.doesNotMatch(html,/id="hik-sentinel-stream-toggle"/);
+  await card._callAudioSentinelService("audio_sentinel",{enabled:false});
+  assert.deepEqual(calls,[{service:"audio_sentinel",entry_id:"A",enabled:false}]);
+});
+
 test("full defaults to standard and inherits the dashboard, with escaped camera labels", () => {
   const {card,render} = setup();
   const html = render();
