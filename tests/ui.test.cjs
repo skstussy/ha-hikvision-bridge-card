@@ -140,3 +140,236 @@ test("changing layout in the editor preserves aliases, manual cameras and nested
   assert.deepEqual(plain[0], {...original,layout:"expanded"});
   assert.deepEqual(plain[1], {...plain[0],ptz_steps:{tilt:7,pan:8}});
 });
+
+test("mini starts with visible PTZ and zoom without hover", () => {
+  const {render} = setup({card_mode:"mini"});
+  const html = render();
+  assert.match(html,/id="hik-mini-ptz"[^>]+aria-expanded="true"/);
+  assert.match(html,/aria-label="PTZ video overlay"\s*>/);
+  assert.equal((html.match(/data-pan=/g)||[]).length,4);
+  assert.equal((html.match(/data-service="zoom"/g)||[]).length,2);
+});
+
+test("mini toggle only changes visibility and persists through a refresh", () => {
+  const {card,render,calls} = setup({card_mode:"mini",controls_mode:"toggle"});
+  const pad = {hidden:true}, button = {setAttribute(key,value){this[key]=value;}};
+  const block = {dataset:{},addEventListener(){}};
+  card.querySelector = selector => ({"#hik-mini-ptz":button,".hik-video-ptz-overlay":pad,
+    ".hik-video-block":block,".hik-video-block.is-mini":block})[selector] || null;
+  assert.match(render(),/aria-label="PTZ video overlay" hidden/);
+  button.onclick({stopPropagation(){}});
+  assert.equal(pad.hidden,false);
+  assert.match(render(),/id="hik-mini-ptz"[^>]+aria-expanded="true"/);
+  button.onclick({stopPropagation(){}});
+  assert.match(render(),/aria-label="PTZ video overlay" hidden/);
+  assert.equal(calls.length,0);
+});
+
+test("explicitly hidden controls and playback both suppress mini PTZ", () => {
+  const {card,render,attrs} = setup({card_mode:"mini",show_controls:false});
+  assert.doesNotMatch(render(),/hik-mini-ptz|data-pan=|data-service="zoom"/);
+  card.config.show_controls = true;
+  attrs.playback_active = true;
+  assert.doesNotMatch(render(),/hik-mini-ptz|data-pan=|data-service="zoom"/);
+});
+
+test("unsupported mini PTZ explains the limitation without movement buttons", () => {
+  const {attrs,render} = setup({card_mode:"mini"});
+  attrs.ptz_supported = false;
+  attrs.ptz_unsupported_reason = "No <control>";
+  const html = render();
+  assert.match(html,/PTZ unavailable. No &lt;control&gt;/);
+  assert.doesNotMatch(html,/data-pan=|data-service="zoom"/);
+});
+
+test("seven restored camera records appear only as disabled options", () => {
+  const {card,states,render} = setup({entry_id:"A"});
+  card._hass.entities = {};
+  for (let n=2;n<=8;n++) {
+    const id = "camera.placeholder_"+n;
+    card._hass.entities[id]={platform:"ha_hikvision_bridge",config_entry_id:"A"};
+    states[id]={state:"unavailable",attributes:{friendly_name:"Camera 01",restored:true}};
+  }
+  const html=render();
+  assert.match(html,/1 of 8 available/);
+  assert.equal((html.match(/disabled>\s*<span class="hc-number"/g)||[]).length,7);
+  assert.equal((html.match(/data-cam=/g)||[]).length,1);
+  assert.equal(card.cameras.length,1);
+  assert.equal(card.selectedCamera.channel,"1");
+});
+
+test("picker honors entry scope, manual selection, visibility and escaping", () => {
+  const {states,card,render}=setup({entry_id:"A"});
+  for(const entry_id of ["A","B"]) states["camera.off"+entry_id]={
+    state:"unavailable",attributes:{channel:2,entry_id,friendly_name:entry_id+" <offline>"}
+  };
+  assert.match(render(),/A &lt;offline&gt;/);
+  assert.doesNotMatch(render(),/B &lt;offline&gt;/);
+  card.config.auto_discover=false;
+  card.config.cameras=[{camera_entity:"camera.a_camera_1"}];
+  assert.doesNotMatch(render(),/hc-picker|offline&gt;/);
+  card.config.auto_discover=true;
+  card.config.show_camera_chips=false;
+  assert.doesNotMatch(render(),/hc-picker|offline&gt;/);
+});
+
+test("numbered buttons disambiguate identical names and flag current motion", () => {
+  const {attrs,states,render}=setup();
+  states["camera.a_camera_2"]={state:"idle",attributes:{...attrs,channel:"2"}};
+  states["binary_sensor.motion"]={state:"on",attributes:{channel:"2",entry_id:"A",alarm_key:"motion_2"}};
+  const html=render();
+  assert.match(html,/CH 01 · Front &lt;door&gt;, Selected/);
+  assert.match(html,/CH 02 · Front &lt;door&gt;, Motion/);
+});
+
+test("manual grid selection overrides previous focus and targets the selected feed", () => {
+  const {card,attrs,states}=setup();
+  states["camera.a_camera_2"]={state:"idle",attributes:{...attrs,channel:"2"}};
+  card._gridMode=true;
+  card._gridFocusChannel=card._cameraKey(card.cameras[0]);
+  card._gridManualFocusUntil=Date.now()+10000;
+  card.render=()=>{};
+  card.selectCamera(1);
+  assert.equal(card._resolveGridFocusChannel(),card._cameraKey(card.cameras[1]));
+});
+
+test("recent time stages the exact instant until Play is pressed", async () => {
+  const {card,attrs,calls,render}=setup();
+  attrs.playback_requested_time="2026-01-01T12:00:00Z";
+  card._playbackOverlayVisible=true;
+  assert.match(render(),/15 min ago/);
+  card._setRecentTime(15);
+  const instant=card.getPlaybackState().quickInstant;
+  assert.ok(Math.abs(Date.now()-Date.parse(instant)-900000)<5000);
+  assert.equal(calls.length,0);
+  await card.startPlayback();
+  assert.equal(calls[0].timestamp,instant);
+  assert.equal(calls[0].entity_id,"camera.a_camera_1");
+});
+
+function audioPanel(status="idle",extra={}) {
+  const fixture=setup();
+  const {states,card}=fixture;
+  card._videoAccessoryPanel="audio_console";
+  const attributes={channel:"1",entry_id:"A",bridge_role:"audio_native_stream_status",
+    enabled:true,classifier_enabled:false,frames_ingested:0,sample_count:0,...extra};
+  states["sensor.renamed_microphone"]={state:status,attributes};
+  const state=()=>card._getAudioSentinelState(card.refsForChannel(card.selectedCamera));
+  return {...fixture,state,attributes};
+}
+
+test("idle audio never gives a monitoring or all-clear indication",()=>{
+  const {render,state}=audioPanel();
+  assert.equal(state().inputStatus,"Idle");
+  assert.doesNotMatch(render(),/>monitoring<|>no gunshot<|Receiving audio|Last result accepted/);
+});
+
+test("old sample totals cannot prove audio is reaching the current stream",()=>{
+  const {state,attributes}=audioPanel("running",{frames_ingested:70,sample_count:90000,
+    native_stream_started_at:new Date().toISOString(),native_stream_last_audio:new Date(Date.now()-2000).toISOString()});
+  assert.equal(state().inputStatus,"Waiting for audio");
+  attributes.native_stream_started_at=new Date(Date.now()-90000).toISOString();
+  attributes.native_stream_last_audio=new Date(Date.now()-30000).toISOString();
+  assert.equal(state().inputStatus,"No recent audio");
+  attributes.native_stream_last_audio=new Date().toISOString();
+  assert.equal(state().inputStatus,"Receiving audio");
+});
+
+test("levels-only start does not silently enable classification",async()=>{
+  const {state,attributes,card,calls}=audioPanel();
+  await card._toggleAudioStream(state(),"sub");
+  attributes.classifier_enabled=true;
+  await card._toggleAudioStream(state(),"main");
+  assert.deepEqual(calls.map(c=>[c.profile,c.classifier,c.entry_id,c.channel]),[["sub",false,"A","1"],["main",true,"A","1"]]);
+});
+
+test("a running input with no samples can still be stopped",async()=>{
+  const {state,card,calls}=audioPanel("running");
+  await card._toggleAudioStream(state(),"active");
+  assert.deepEqual(calls.map(c=>c.service),["audio_stop_stream"]);
+});
+
+test("fallback classifier is distinct from the model and does not leak runtime errors",()=>{
+  const {state,attributes,render}=audioPanel("running",{classifier_enabled:true,
+    native_stream_last_audio:new Date().toISOString(),classifier_runtime_status:"error",
+    classifier_runtime_backend:"signal_heuristic",classifier_runtime_error:"sensitive-debug-text"});
+  assert.equal(state().runtime,"Heuristic fallback");
+  assert.match(render(),/YAMNet unavailable/);
+  assert.doesNotMatch(render(),/sensitive-debug-text/);
+  attributes.classifier_runtime_status="ready";
+  attributes.classifier_runtime_backend="yamnet";
+  assert.equal(state().runtime,"YAMNet");
+});
+
+test("a service failure gives feedback without showing private error details",async()=>{
+  const {card,state,render}=audioPanel();
+  card._hass.callService=async()=>{throw new Error("private-stream-address")};
+  await card._toggleAudioStream(state(),"active");
+  assert.match(render(),/Could not start monitoring/);
+  assert.doesNotMatch(render(),/private-stream-address/);
+});
+
+test("stopped audio does not replay previous results as current",()=>{
+  const {render,state}=audioPanel("stopped",{classifier_enabled:true,last_classifier_accepted:true,
+    native_stream_last_audio:new Date().toISOString(),classifier_runtime_status:"ready"});
+  assert.equal(state().receiving,false);
+  assert.doesNotMatch(render(),/Last result accepted|Receiving audio/);
+});
+
+function alarmPanel(ports=["1","2","3","4"]) {
+  const fixture=setup();
+  const {card,states}=fixture;
+  card._videoAccessoryPanel="alarm";
+  const stream=states["binary_sensor.recorder_connection"]={state:"on",attributes:{
+    entry_id:"A",bridge_role:"alarm_stream",alarm_inventory_available:true,alarm_input_ids:ports
+  }};
+  return {...fixture,stream};
+}
+
+test("connected stream with four unreported inputs shows all eleven unknown states",()=>{
+  const {render}=alarmPanel();
+  const html=render();
+  assert.match(html,/Stream connected. 0 of 11/);
+  assert.match(html,/0 of 4 reported/);
+  assert.match(html,/Alarm input 4/);
+  assert.match(html,/None yet/);
+  assert.doesNotMatch(html,/All clear|Disconnected/);
+});
+
+test("disconnect is distinct from a quiet connection and hides stale event details",()=>{
+  const {render,stream}=alarmPanel();
+  stream.state="off";
+  stream.attributes.last_event_type="stale-event";
+  assert.match(render(),/event stream disconnected/);
+  assert.doesNotMatch(render(),/stale-event|Waiting for the first/i);
+  stream.state="unavailable";
+  assert.match(render(),/stream status unavailable/);
+});
+
+test("live alarms remain prominent despite partial coverage",()=>{
+  const {render,stream,states}=alarmPanel();
+  Object.assign(stream.attributes,{last_event_type:"motion",alarm_messages_received:6,alarm_events_applied:1});
+  states["binary_sensor.patio"]={state:"on",attributes:{entry_id:"A",channel:"1",alarm_key:"motion_1"}};
+  const html=render();
+  assert.match(html,/1 active · partial coverage/);
+  assert.match(html,/1 of 11/);
+  assert.match(html,/Messages received/);
+  assert.match(html,/Events applied/);
+});
+
+test("all clear requires explicit inventory and fresh off reports",()=>{
+  const {render,stream,states}=alarmPanel([]);
+  for (const type of ["motion","video_loss","intrusion","line_crossing","tamper"]) {
+    states["binary_sensor."+type]={state:"off",attributes:{entry_id:"A",channel:"1",alarm_key:type+"_1"}};
+  }
+  for (const role of ["disk_error","disk_full"]) {
+    states["binary_sensor."+role]={state:"off",attributes:{entry_id:"A",bridge_role:role}};
+  }
+  assert.match(render(),/All clear/);
+  assert.match(render(),/None configured/);
+  states["binary_sensor.motion"].attributes.restored=true;
+  assert.doesNotMatch(render(),/All clear/);
+  states["binary_sensor.motion"].attributes.restored=false;
+  delete stream.attributes.alarm_inventory_available;
+  assert.doesNotMatch(render(),/All clear/);
+});

@@ -61,13 +61,15 @@ These legends help fuel development.
 
 This Lovelace card provides live viewing, PTZ controls, playback and recorder information for [HA Hikvision Bridge](https://github.com/skstussy/ha-hikvision-bridge). Install the card and integration separately.
 
-## 1.7.0b1 prerelease
+## 1.7.0b2 prerelease
 
-Back up Home Assistant, then enable prereleases for both repositories in HACS.
-Install [Bridge 1.2.0b1](https://github.com/skstussy/ha-hikvision-bridge/releases/tag/1.2.0b1)
-and restart Home Assistant before upgrading the card. Refresh your dashboard after the update.
-Keep your existing YAML and HACS resource. Add a manual resource only for manual installations.
-See the [upgrade notes](RELEASE-1.7.0b1.md) for behavior changes and rollback instructions.
+Mini cards have a persistent **PTZ** button on the live toolbar. Tap it to show or hide pan,
+tilt, home and zoom. With `controls_mode: always` the pad starts open. With `controls_mode: toggle`
+it starts closed. Set `show_controls: false` to hide the button and pad.
+
+On full cards, open the camera list to search by name or channel. A count such as **1/8**
+means one of eight cameras is available. Saved cameras that Home Assistant has not loaded are
+marked **Not loaded** and cannot be selected. See the [upgrade notes](RELEASE-1.7.0b2.md).
 
 ## Why this card exists
 
@@ -168,6 +170,19 @@ If the browser still shows an older card, hard refresh it and check that only on
 - Alarm counts cover the selected camera and its recorder. Incomplete coverage means at least one signal is unavailable or the alarm stream is disconnected. Storage health can also be unknown.
 - The audio panel shows clip duration, sample count, frames and sample rate. This action does not save a recording.
 
+### Check alarms
+
+Open **Alarms** on a full card. **Connected** describes the recorder event stream. Each camera alarm, disk alarm and physical input stays unknown until the bridge sees its own active or inactive report on this connection. The storage health reading comes from a separate recorder poll.
+
+With Bridge 1.2.0b2, **Messages received** counts parsed notifications. **Events applied** counts recognized reports assigned to alarm states. Counters reset on reconnect. To verify live delivery, compare a recent event in the recorder log with the card's last event type, channel and time. No manual triggering is required.
+
+### Verify Audio Sentinel
+
+Open **More → Audio** on a live camera. Leave the speaker muted and select **Start monitoring** only when you want the bridge to process camera audio. Confirm that **Receiving audio** appears, the sample count increases and the last audio time advances. If the input stays idle or waiting, check the selected profile for an audio track and review the Home Assistant logs. Stop monitoring before changing profiles.
+
+Classification is a separate switch. Enable it to request analysis. **Waiting for analysis** means the selected runtime has yet to report a result. **Heuristic fallback** means the optional YAMNet model could not run and the built-in classifier was used. Previous results and sample totals may remain after stopping. The card treats a last audio timestamp more than 15 seconds away from the browser clock as stale. Keep both clocks synchronized.
+
+
 
 ## 🧠 Basic usage
 
@@ -228,6 +243,7 @@ Existing YAML continues to work without adding settings. The visual editor updat
 | `layout` | `compact`, `standard` or `expanded` adjust spacing on the full card. | `standard` |
 | `theme` | `auto` follows Home Assistant. Choose `light` or `dark` for a fixed appearance. | `auto` |
 | `controls_mode` | `always` opens PTZ initially. `toggle` starts collapsed. | `always` |
+| `show_controls` | Show the PTZ tools on full and mini cards. | `true` |
 
 - **PTZ** groups pan, tilt, zoom, speed, home and lens controls. The counters estimate movement from commands. After an uncertain move, check the view before resetting the home reference.
 - **Playback** appears when the recorder supports it. The panel uses the configured jump presets and multiplier.

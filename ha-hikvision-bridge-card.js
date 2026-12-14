@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b1";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b2";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -246,6 +246,9 @@ _pushDebugEntry(entry) {
     this._debugSnapshotLastActivityAt = Number.isFinite(this._debugSnapshotLastActivityAt) ? this._debugSnapshotLastActivityAt : 0;
     this._debugViewState = this._debugViewState || { feedScrollTop: 0, terminalBodyScrollTop: 0, feedAtBottom: true };
     this._panelOpenState = this._panelOpenState || {};
+    this._pickerOpen = false;
+    this._pickerQuery = "";
+    this._lastStripKey = null;
     this._gridMode = this._gridMode ?? false;
     this._gridFocusChannel = this._gridFocusChannel ?? null;
     this._gridManualFocusUntil = Number.isFinite(this._gridManualFocusUntil) ? this._gridManualFocusUntil : 0;
@@ -266,6 +269,7 @@ _pushDebugEntry(entry) {
 
 
   disconnectedCallback() {
+    window.clearTimeout(this._audioFreshnessTimer);
     this._debugOverlayOpen = false;
     this._releaseDebug();
     this.stopMove();
@@ -594,8 +598,7 @@ _pushDebugEntry(entry) {
 
   _cameraHasMotion(camera) {
     if (!camera || camera.channel == null) return false;
-    const refs = this.refsForChannel(camera);
-    const motionEntity = refs.motion ? this.getEntity(refs.motion) : null;
+    const motionEntity = this.getEntity(this.findEntityForChannel(camera.channel, "motion", camera));
     return String(motionEntity?.state || "").toLowerCase() === "on";
   }
 
@@ -2512,6 +2515,12 @@ _toggleDebugFilter(kind, value) {
       if (kind === "camera" && cam?.camera_entity) return entityId === cam.camera_entity;
       return !cam?.entry_id || this._entryForEntity(entityId) === cam.entry_id;
     });
+    if (kind === "audio_stream_status" || kind === "audio_level" || kind === "audio_peak") {
+      const role = kind === "audio_stream_status" ? "audio_native_stream_status" : kind;
+      const matches = entries.filter(([id, item]) => id.startsWith("sensor.") && item.attributes?.bridge_role === role);
+      if (matches.length) return matches.length === 1 ? matches[0][0] : null;
+      entries = entries.filter(([id,item]) => id.startsWith("sensor.") && !item.attributes?.bridge_role);
+    }
     // A video classifier has the same suffix. Require an explicit media role
     // or an unambiguous audio-specific name on earlier backend versions.
     if (kind.startsWith("audio_classifier_") && kind !== "audio_classifier_enabled") {
@@ -2712,7 +2721,7 @@ _toggleDebugFilter(kind, value) {
     result.diskError = unique(matches("disk_error", /_disk_error_alarm$/));
     const inputs = new Map();
     const stream = states[result.alarmStream]?.attributes || {};
-    result.inputsIncomplete = stream.alarm_inventory_available === false;
+    result.inputsIncomplete = stream.alarm_inventory_available !== true || !Array.isArray(stream.alarm_input_ids);
     for (const [id, item] of matches("alarm_input", /_alarm_input_\d+$/)) {
       const port = String(item.attributes?.input_id ?? id.match(/_alarm_input_(\d+)$/)?.[1] ?? id);
       const previous = inputs.get(port);
@@ -2723,16 +2732,17 @@ _toggleDebugFilter(kind, value) {
       }
       inputs.set(port, id);
     }
-    if (Array.isArray(stream.alarm_input_ids) && stream.alarm_input_ids.some(id => !inputs.has(String(id)))) {
-      result.inputsIncomplete = true;
-    }
+    const expected = Array.isArray(stream.alarm_input_ids) ? [...new Set(stream.alarm_input_ids.map(String))] : [];
+    result.missingInputs = expected.filter(port => !inputs.has(port));
+    if (result.missingInputs.length) result.inputsIncomplete = true;
+    result.inputPorts = [...inputs.keys()];
     result.alarmInputs = [...inputs.values()];
     return result;
   }
 
   _cameraAvailable(entity) {
     const attrs = entity?.attributes;
-    return !!attrs && !["unavailable", "unknown"].includes(entity.state)
+    return !!attrs && !attrs.restored && !["unavailable", "unknown"].includes(entity.state)
       && attrs.online !== false && attrs.identity_uncertain !== true && attrs.card_visible !== false;
   }
 
@@ -2832,6 +2842,126 @@ _toggleDebugFilter(kind, value) {
     if (index < 0) return null;
     this._selectedIndex = index;
     return cams[index];
+  }
+
+  // Unavailable entries are informational only. Keep them out of every
+  // command, player, auto-cycle and grid selection path.
+  _unavailableCameras() {
+    const result = [];
+    for (const [id, state] of Object.entries(this._hass?.states || {})) {
+      if (!id.startsWith("camera.") || this._cameraAvailable(state)) continue;
+      const attrs = state.attributes || {};
+      const platform = this._hass.entities?.[id]?.platform;
+      const entry = this._entryForEntity(id);
+      if (!entry || (this.config.entry_id && entry !== this.config.entry_id)) continue;
+      if (platform && platform !== "ha_hikvision_bridge") continue;
+      const manual = (this.config.cameras || []).find(item =>
+        (!item.entry_id || item.entry_id === entry) && (item.camera_entity === id ||
+        (!item.camera_entity && attrs.channel != null && String(item.channel) === String(attrs.channel))));
+      if (this.config.auto_discover === false && !manual) continue;
+      if (!manual && platform !== "ha_hikvision_bridge" && !(attrs.entry_id && attrs.channel != null)) continue;
+      const reason = attrs.restored ? "Not loaded" : attrs.identity_uncertain ? "Check identity" :
+        attrs.online === false ? "Offline" : attrs.card_visible === false ? "No stream" : "Unavailable";
+      result.push({ name:this._normalizeName(manual?.name || attrs.friendly_name, id.slice(7).replaceAll("_"," ")),
+        channel:attrs.channel ?? manual?.channel, camera_entity:id, reason });
+    }
+    return result.sort((a,b) => Number(a.channel ?? Infinity) - Number(b.channel ?? Infinity));
+  }
+
+  _renderCameraPicker(cameras, missing) {
+    if (cameras.length + missing.length < 2) return "";
+    const escape = value => this.escapeHtml(String(value));
+    const total = cameras.length + missing.length;
+    const all = [...cameras, ...missing];
+    const rows = all.map((cam, i) => {
+      const name = String(cam.name || `Camera ${cam.channel}`);
+      const channel = cam.channel == null ? "" : String(cam.channel).padStart(2, "0");
+      const motion = !cam.reason && this._cameraHasMotion(cam);
+      const selected = !cam.reason && i === this.selected;
+      const duplicate = all.some(other => other !== cam && other.name === cam.name && other.channel === cam.channel);
+      const title = `${channel ? "CH " + channel + " · " : ""}${name}${duplicate ? " · " + cam.camera_entity : ""}`;
+      const label = `<span class="hc-number" aria-hidden="true">${escape(channel || "–")}</span>
+        <span class="hc-cam-label">${escape(name)}${duplicate ? `<small>${escape(cam.camera_entity)}</small>` : ""}</span>`;
+      const badge = motion ? '<ha-icon class="hc-motion" icon="mdi:motion-sensor" aria-hidden="true"></ha-icon>' : "";
+      const status = cam.reason || (motion ? "Motion" : selected ? "Selected" : "Available");
+      const attrs = `title="${escape(title)}" aria-label="${escape(title + ", " + status)}"`;
+      return {
+        chip: cam.reason ? "" : `<button class="hc-action" type="button" id="hc-camera-${i}" data-cam="${i}"
+          aria-pressed="${selected}" ${attrs}>${label}${badge}</button>`,
+        option: `<button class="hc-action hc-option" type="button" data-channel="${escape(channel)}" ${attrs}
+          ${cam.reason ? "disabled" : `id="hc-option-${i}" data-cam="${i}" aria-pressed="${selected}"`}>
+          ${label}<span class="hc-option-state">${badge}${escape(status)}</span></button>`
+      };
+    });
+    return `<div class="hc-picker">
+      <div class="hc-switch">
+        <button type="button" class="hc-action hc-browse" id="hc-browse" aria-expanded="${!!this._pickerOpen}"
+          aria-label="Browse cameras, ${cameras.length} of ${total} available" title="Browse cameras">
+          <ha-icon icon="mdi:format-list-bulleted"></ha-icon><span>${missing.length ? `${cameras.length}/${total}` : `All ${total}`}</span>
+        </button>
+        ${cameras.length > 1 ? `<div class="hc-cameras" role="group" aria-label="Cameras">${rows.map(r => r.chip).join("")}</div>` :
+          `<button type="button" id="hc-show-missing" class="hc-missing">${missing.length} unavailable <ha-icon icon="mdi:chevron-down"></ha-icon></button>`}
+      </div>
+      <section class="hc-directory" aria-label="Camera list" ${this._pickerOpen ? "" : "hidden"}>
+        <div class="hc-row"><label class="hc-find"><ha-icon icon="mdi:magnify"></ha-icon>
+          <input type="search" id="hc-find" autocomplete="off" aria-label="Find camera" placeholder="Name or channel" value="${escape(this._pickerQuery || "")}">
+        </label>${this._uiButton("hc-close-list","close","Close camera list",{iconOnly:true})}</div>
+        <div class="hc-row hc-secondary"><span role="status" id="hc-results"></span>
+          ${missing.length ? `<span class="hc-warn">${missing.length} unavailable</span>` : ""}</div>
+        <div class="hc-options">${rows.map(r => r.option).join("")}</div>
+        ${missing.some(c => c.reason === "Not loaded") ? '<div class="hc-secondary">Home Assistant has saved cameras that did not load. Check Camera errors in Settings → System → Logs.</div>' : ""}
+      </section>
+    </div>`;
+  }
+
+  _bindCameraPicker(scrollTop) {
+    const picker = this.querySelector(".hc-picker");
+    if (!picker) return;
+    const toggle = picker.querySelector("#hc-browse");
+    const panel = picker.querySelector(".hc-directory");
+    const input = picker.querySelector("#hc-find");
+    const list = picker.querySelector(".hc-options");
+    const options = Array.from(list.children);
+    const filter = () => {
+      this._pickerQuery = input.value;
+      const query = input.value.trim().toLowerCase();
+      const channel = query.match(/^(?:ch\s*)?(\d+)$/)?.[1];
+      let count = 0;
+      for (const button of options) {
+        button.hidden = channel ? button.dataset.channel !== channel.padStart(2, "0") :
+          !button.title.toLowerCase().includes(query);
+        if (!button.hidden) count++;
+      }
+      picker.querySelector("#hc-results").textContent = !count ? "No matching cameras" :
+        query ? `${count} match${count === 1 ? "" : "es"}` : `${options.filter(b => !b.disabled).length} available`;
+    };
+    const expand = open => {
+      this._pickerOpen = open;
+      panel.hidden = !open;
+      toggle.setAttribute("aria-expanded", String(open));
+      if (!open) input.value = "";
+      filter();
+      (open ? input : toggle).focus({preventScroll:true});
+    };
+    toggle.onclick = () => expand(panel.hidden);
+    const warning = picker.querySelector("#hc-show-missing");
+    if (warning) warning.onclick = toggle.onclick;
+    picker.querySelector("#hc-close-list").onclick = () => expand(false);
+    input.oninput = () => { filter(); list.scrollTop = 0; };
+    picker.onkeydown = ev => {
+      if (ev.key === "Escape" && !panel.hidden) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        expand(false);
+      } else if (ev.target === input && !ev.isComposing && ["Enter","ArrowDown"].includes(ev.key)) {
+        ev.preventDefault();
+        const first = options.find(b => !b.disabled && !b.hidden);
+        if (ev.key === "Enter") first?.click();
+        else first?.focus();
+      }
+    };
+    filter();
+    list.scrollTop = scrollTop;
   }
 
   _selectKnownCamera(cam, reason = "manual") {
@@ -3460,6 +3590,7 @@ syncPlaybackState(cameraAttrs = {}) {
     // client has won. Keep the last confirmation until this request settles.
     if (state.seekToken) state.seekToken.confirmed = requested;
     if (!state.pendingTime || requested === state.pendingTime || state.seekToken?.settled) {
+      state.quickInstant = null;
       state.pendingTime = "";
       state.currentTime = requested;
       state.seekToken = null;
@@ -3619,7 +3750,8 @@ async startPlayback(timestamp = null, legacyStep = false) {
   if (!refs.camera) return;
   const state = this.getPlaybackState(cam);
   const confirmed = this.getEntity(refs.camera)?.attributes?.playback_requested_time;
-  const input = timestamp || (!state.pendingTime && confirmed) || state.currentTime || this.formatDateTimeLocal();
+  const input = timestamp || (state.pendingTime ? state.quickInstant : confirmed) || state.currentTime || this.formatDateTimeLocal();
+  state.quickInstant = null;
   const instant = new Date(input);
   if (!Number.isFinite(instant.getTime())) throw new Error("Invalid playback time");
   const requested = this.formatDateTimeLocal(instant);
@@ -3667,6 +3799,7 @@ async stopPlayback() {
   if (!refs.camera) return;
   const state = this.getPlaybackState(cam);
   state.seekToken = null;
+  state.quickInstant = null;
   state.pendingTime = "";
   state.seekInFlight = false;
   state.lastSeekAt = 0;
@@ -3731,7 +3864,7 @@ async seekPlayback(direction = 1) {
   const presetSeconds = Number(state.preset || 1);
   const seconds = Number(direction || 1) * presetSeconds;
   const confirmed = camAttrs.playback_requested_time || camAttrs.playback_clip_start_time;
-  const baseValue = (state.pendingTime && state.currentTime) || confirmed || state.currentTime || this.formatDateTimeLocal();
+  const baseValue = (state.pendingTime && (state.quickInstant || state.currentTime)) || confirmed || state.currentTime || this.formatDateTimeLocal();
   // Older integrations return a recorder-local wall time with no offset.
   const legacyStep = !state.pendingTime && confirmed && !/(?:Z|[+-]\d\d:?\d\d)$/i.test(confirmed);
   const base = new Date(baseValue);
@@ -3744,6 +3877,7 @@ async seekPlayback(direction = 1) {
   }
 
   base.setTime(base.getTime() + seconds * 1000);
+  state.quickInstant = null;
   state.currentTime = this.formatDateTimeLocal(base);
   state.seekToken = null;
   state.pendingTime = state.currentTime;
@@ -3777,7 +3911,15 @@ async seekPlayback(direction = 1) {
     const nextKey = nextCamera?.channel != null ? this._cameraKey(nextCamera) : `idx:${nextIndex}`;
     const nextNoMotionSince = this._cameraHasMotion(nextCamera) ? 0 : Date.now();
     this._clearMiniCameraCycleTimer();
+    if (this._gridMode && nextCamera) {
+      if (this._gridFocusTransitionTimer) clearTimeout(this._gridFocusTransitionTimer);
+      this._gridFocusTransitionTimer = null;
+      this._gridPendingFocusChannel = null;
+      this._gridFocusChannel = nextKey;
+      this._gridManualFocusUntil = Date.now() + 45000;
+    }
     if (nextKey === this._selectedKey) {
+      if (this._gridMode) this.render();
       this._miniCycleSelectedKey = nextKey;
       this._miniNoMotionSince = nextNoMotionSince;
       return;
@@ -3865,7 +4007,9 @@ async seekPlayback(direction = 1) {
 
 
 alarmState(entityId) {
-  const value = entityId && this.getEntity(entityId)?.state;
+  const entity = entityId && this.getEntity(entityId);
+  if (entity?.attributes?.restored) return "unavailable";
+  const value = entity?.state;
   return value === "on" || value === "off" ? value : "unavailable";
 }
 
@@ -3943,14 +4087,21 @@ renderAlarmTable(rows = [], emptyText = "No alarm data") {
 
 
 _buildAlarmDashboardData(globalRefs = {}, dvr = {}, refs = {}, storageSummary = {}) {
-  const stream = this.getEntity(globalRefs.alarmStream)?.attributes || {};
+  const connection = this.alarmState(globalRefs.alarmStream);
+  const connected = connection === "on";
+  const stream = connected ? this.getEntity(globalRefs.alarmStream)?.attributes || {} : {};
   const inputs = globalRefs.alarmInputs || [];
+  const missing = globalRefs.missingInputs || [];
+  const inventoryKnown = stream.alarm_inventory_available === true && Array.isArray(stream.alarm_input_ids);
+  const inputTotal = inputs.length + missing.length;
+  const inputReports = inputs.filter(id => this.alarmState(id) !== "unavailable").length;
+  const unknown = connected ? "No report" : "Unavailable";
   const inputCount = inputs.filter(id => this.alarmOn(id)).length;
   const diskIds = [globalRefs.diskFull, globalRefs.diskError];
   const diskIssues = diskIds.filter(id => this.alarmOn(id)).length;
   const row = (name, entityId, icon, idle = "Idle") => {
     const state = this.alarmState(entityId);
-    if (state === "unavailable") return { name, value: "Unavailable", level: "neutral", icon };
+    if (state === "unavailable") return { name, value: unknown, level: "neutral", icon };
     return { name, value: state === "on" ? "Active" : idle, level: state === "on" ? "warn" : "good", icon };
   };
   const cameraEvents = [
@@ -3966,14 +4117,30 @@ _buildAlarmDashboardData(globalRefs = {}, dvr = {}, refs = {}, storageSummary = 
     row("Disk full", globalRefs.diskFull, "mdi:harddisk", "Clear"),
     row("Disk warnings", globalRefs.diskError, "mdi:alert-circle-outline", "Clear"),
     ...inputs.map((id, index) => row(this.getEntity(id)?.attributes?.friendly_name ||
-      `Alarm input ${index + 1}`, id, "mdi:alarm-light-outline")),
+      `Alarm input ${globalRefs.inputPorts?.[index] || index + 1}`, id, "mdi:alarm-light-outline")),
+    ...missing.map(port => row(`Alarm input ${port}`, null, "mdi:alarm-light-outline")),
   ];
   const observed = new Set([...cameraEvents.map(([, id]) => id), ...diskIds, ...inputs].filter(Boolean));
   const activeCount = [...observed].filter(id => this.alarmOn(id)).length;
   const assigned = cameraEvents.map(([, id]) => id).filter(Boolean);
-  const partial = new Set(assigned).size !== assigned.length ||
-    !!globalRefs.inputsIncomplete || !this.alarmOn(globalRefs.alarmStream) ||
+  const ambiguous = new Set(assigned).size !== assigned.length;
+  const partial = ambiguous || !inventoryKnown || !!globalRefs.inputsIncomplete || !connected ||
     [...cameraAlarmRows, ...nvrAlarmRows].some(item => item.level === "neutral");
+  const total = cameraAlarmRows.length + nvrAlarmRows.length;
+  const known = [...observed].filter(id => this.alarmState(id) !== "unavailable").length;
+  const connectionLabel = connected ? "Connected" : connection === "off" ? "Disconnected" : "Unavailable";
+  let explanation = "";
+  if (!connected) {
+    explanation = connection === "off" ? "Recorder event stream disconnected. Waiting for reconnection." :
+      "Alarm stream status unavailable. Check the recorder integration in Home Assistant.";
+  } else if (partial) {
+    const reports = `${known} of ${total} alarm states reported for this camera and recorder.`;
+    const detail = !inventoryKnown ? "The recorder input list is unavailable." :
+      ambiguous ? "Multiple alarms match the same sensor." :
+      !known && !stream.last_event_type ? "Waiting for the first recognized event on this connection." :
+      known < total ? "Unreported states remain unknown." : "Check for duplicate input sensors.";
+    explanation = `Stream connected. ${reports} ${detail}`;
+  }
   const countLabel = partial ? (activeCount ? `${activeCount} active · partial coverage` : "Incomplete coverage")
     : activeCount ? `${activeCount} active` : "All clear";
   const lastType = this.formatAlarmLabel(stream.last_event_type);
@@ -3981,6 +4148,7 @@ _buildAlarmDashboardData(globalRefs = {}, dvr = {}, refs = {}, storageSummary = 
   const lastState = this.formatAlarmLabel(stream.last_event_state);
   const diskState = diskIssues ? "Warning" : storageSummary.health || "Unknown";
   const alarmSummaryRows = [
+    {name:"Event stream", value:connectionLabel, level:connected ? "good" : "warn", icon:"mdi:access-point"},
     {
       name: "Camera and recorder",
       value: countLabel,
@@ -3989,24 +4157,31 @@ _buildAlarmDashboardData(globalRefs = {}, dvr = {}, refs = {}, storageSummary = 
     },
     {
       name: "Disk warnings",
-      value: diskIssues ? `${diskIssues} active` : diskIds.every(id => this.alarmState(id) === "off") ? "Clear" : "Unavailable",
+      value: diskIssues ? `${diskIssues} active` : diskIds.every(id => this.alarmState(id) === "off") ? "Clear" : unknown,
       level: diskIssues ? "warn" : diskIds.every(id => this.alarmState(id) === "off") ? "good" : "neutral",
       icon: "mdi:alert-circle-outline",
     },
     {
       name: "Alarm inputs",
-      value: inputCount ? `${inputCount} active` : !globalRefs.inputsIncomplete && inputs.length && inputs.every(id => this.alarmState(id) === "off") ? "Idle" : "Unavailable",
+      value: inputCount ? `${inputCount} active` : !inventoryKnown ? "Unknown" : !inputTotal ? "None configured" :
+        inputReports === inputTotal && !globalRefs.inputsIncomplete ? "Idle" : `${inputReports} of ${inputTotal} reported`,
       level: inputCount ? "warn" : "neutral",
       icon: "mdi:alarm-light-outline",
     },
   ];
   const alarmMetaRows = [
+    ...(Number.isInteger(stream.alarm_messages_received) && Number.isInteger(stream.alarm_events_applied) ? [
+      {name:"Messages received", value:String(stream.alarm_messages_received), level:"neutral", icon:"mdi:email-outline"},
+      {name:"Events applied", value:String(stream.alarm_events_applied), level:"neutral", icon:"mdi:check-circle-outline"},
+    ] : []),
     {
       name: "Last event",
-      value: lastType,
+      value: stream.last_event_type ? lastType : connected ? "None yet" : "Unavailable",
       level: "neutral",
       icon: "mdi:history",
     },
+    ...(stream.last_event_at ? [{name:"Last event time", value:this.formatDateTimeLocal(stream.last_event_at).replace("T"," "),
+      level:"neutral", icon:"mdi:clock-outline"}] : []),
     {
       name: "Channel / input",
       value: String(lastChannel),
@@ -4027,7 +4202,7 @@ _buildAlarmDashboardData(globalRefs = {}, dvr = {}, refs = {}, storageSummary = 
     },
   ];
   return {
-    activeCount, partial, countLabel,
+    activeCount, partial, countLabel, explanation,
     activeCameraEvents,
     alarmSummaryRows,
     alarmMetaRows,
@@ -4088,7 +4263,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
           <div class="hik-alarm-terminal-body">
             ${dashboard.activeCount ? `<div class="hc-alert" role="status">
               ${this.escapeHtml(this._activeAlarmNames(dashboard))}</div>` : ""}
-            ${dashboard.partial ? '<p class="hc-warning">Some alarm sensors are unavailable. Coverage is incomplete.</p>' : ""}
+            ${dashboard.partial ? `<p class="hc-warning" role="status">${this.escapeHtml(dashboard.explanation)}</p>` : ""}
             <div class="hik-alarm-terminal-grid">
             <div class="hik-alarm-terminal-card">
               <div class="hik-alarm-terminal-kicker">summary</div>
@@ -4103,7 +4278,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
               ${this.renderAlarmTable(dashboard.cameraAlarmRows, dashboard.activeCameraEvents.length ? "" : "No camera alarm data")}
             </div>
             <div class="hik-alarm-terminal-card">
-              <div class="hik-alarm-terminal-kicker">nvr alarms</div>
+              <div class="hik-alarm-terminal-kicker">Recorder alarms</div>
               ${this.renderAlarmTable(dashboard.nvrAlarmRows, "No active NVR alarms")}
             </div>
           </div>
@@ -4940,15 +5115,36 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
     const enabledEntity = refs.audioEnabled ? this.getEntity(refs.audioEnabled) : null;
     const classifierEnabledEntity = refs.audioClassifierEnabled ? this.getEntity(refs.audioClassifierEnabled) : null;
     const attrs = streamStatusEntity?.attributes || {};
+    const streamStatus = String(streamStatusEntity?.state || attrs.native_stream_status || "unavailable");
+    const last = Date.parse(attrs.native_stream_last_audio);
+    const started = Date.parse(attrs.native_stream_started_at);
+    // Frame and sample totals survive a restart. They cannot prove current input.
+    const received = Number.isFinite(last) && (!Number.isFinite(started) || last >= started);
+    const recent = received && Math.abs(Date.now() - last) <= 15000;
+    const receiving = streamStatus === "running" && recent && attrs.enabled !== false;
+    const classifierEnabled = typeof attrs.classifier_enabled === "boolean"
+      ? attrs.classifier_enabled : classifierEnabledEntity?.state === "on";
+    const fallback = attrs.classifier_runtime_backend === "signal_heuristic" &&
+      attrs.classifier_runtime_status === "error";
+    const inputStatus = streamStatus === "running" ?
+      (attrs.enabled === false ? "Capture disabled" : receiving ? "Receiving audio" :
+       received ? "No recent audio" : "Waiting for audio") :
+      ({starting:"Starting", stopped:"Stopped", idle:"Idle", error:"Stream error"})[streamStatus] || "Status unavailable";
+    const runtime = !classifierEnabled ? "Off" : !receiving ? "Waiting for audio" :
+      fallback ? "Heuristic fallback" : attrs.classifier_runtime_status === "error" ? "Classifier error" :
+      attrs.classifier_runtime_status === "running" ? "Classifying" :
+      attrs.classifier_runtime_status !== "ready" ? "Waiting for analysis" :
+      attrs.classifier_runtime_backend === "yamnet" ? "YAMNet" : "Heuristic";
     return {
-      streamStatus: String(streamStatusEntity?.state || attrs.native_stream_status || "idle"),
+      streamStatus, receiving, inputStatus, runtime, freshUntil:last + 15000,
+      fallback: fallback && receiving && classifierEnabled,
       streamError: attrs.native_stream_error || "",
       streamProfile: attrs.native_stream_profile || "active",
       streamSource: attrs.native_stream_source || "-",
       framesIngested: Number(attrs.frames_ingested || 0),
       sampleCount: Number(attrs.sample_count || 0),
       lastAudio: attrs.native_stream_last_audio || "",
-      label: labelEntity?.state && labelEntity.state !== "unknown" ? labelEntity.state : "-",
+      label: labelEntity?.state && !["unknown","unavailable"].includes(labelEntity.state) ? labelEntity.state : "-",
       confidence: Number(confEntity?.state || 0),
       threshold: Number(thresholdEntity?.state || attrs.classifier_threshold || 0),
       level: Number(levelEntity?.state || 0),
@@ -4957,10 +5153,10 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
       gunshotActive: gunshotEntity?.state === "on",
       lastGunshot: lastGunshotEntity?.state && lastGunshotEntity.state !== "unknown" ? lastGunshotEntity.state : "",
       enabled: enabledEntity?.state === "on",
-      classifierEnabled: classifierEnabledEntity?.state === "on",
+      classifierEnabled,
       calibrationProfile: attrs.calibration_profile || "balanced",
       calibrationScore: Number(attrs.calibration_score || 0),
-      classifierAccepted: attrs.last_classifier_accepted === true,
+      classifierAccepted: receiving && classifierEnabled && attrs.last_classifier_accepted === true,
     };
   }
 
@@ -5000,6 +5196,25 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
       request.text = "Clip summary unavailable. Check administrator access and the recorder connection.";
     }
     if (this._clipSummary === request && this._selectedKey === key) this.render();
+  }
+
+  async _runAudioAction(service, data = {}) {
+    const key = this._selectedKey;
+    const request = this._audioAction = {key, error:""};
+    try {
+      await this._callAudioSentinelService(service, data);
+    } catch {
+      // Service errors can contain private stream details.
+      request.error = service === "audio_start_stream"
+        ? "Could not start monitoring. Check the stream’s audio track, permissions and Home Assistant logs."
+        : "Audio command failed. Check permissions and Home Assistant logs.";
+    }
+    if (this._audioAction === request && this._selectedKey === key) this.render();
+  }
+
+  _toggleAudioStream(state, profile) {
+    if (["running", "starting"].includes(state.streamStatus)) return this._runAudioAction("audio_stop_stream");
+    return this._runAudioAction("audio_start_stream", {profile, classifier:state.classifierEnabled});
   }
 
   _renderAudioSentinelPanel(refs = {}) {
@@ -5088,12 +5303,20 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
   const speakerPercent = Math.round((this._audioMeterLevel || 0) * 100);
   const speakerPeak = Math.round((this._audioMeterPeak || 0) * 100);
   const sentinel = this._getAudioSentinelState(refs);
+  if (showMonitor && sentinel.receiving && this.isConnected) {
+    // A stalled stream may have no further state changes to trigger a render.
+    this._audioFreshnessTimer = window.setTimeout(() => {
+      if (this.isConnected && this._videoAccessoryPanel === "audio_console") this._queueRender();
+    }, Math.max(1, sentinel.freshUntil - Date.now() + 1));
+  }
   const confidencePct = Math.round(Math.max(0, Math.min(1, sentinel.confidence || 0)) * 100);
   const thresholdPct = Math.round(Math.max(0, Math.min(1, sentinel.threshold || 0)) * 100);
   const levelPct = Math.round(Math.max(0, Math.min(100, Number(sentinel.level || 0))));
   const peakPct = Math.round(Math.max(0, Math.min(100, Number(sentinel.peak || 0))));
-  const classifierBadgeClass = sentinel.classifierAccepted ? "is-clear" : "";
-  const classifierBadgeLabel = sentinel.classifierAccepted ? "accepted" : "monitoring";
+  const streamActive = ["running", "starting"].includes(sentinel.streamStatus);
+  const profile = !streamActive && this._audioProfile?.key === this._selectedKey ?
+    this._audioProfile.value : sentinel.streamProfile;
+  const commandError = this._audioAction?.key === this._selectedKey && this._audioAction.error;
   return `
     <div class="hik-storage-terminal-overlay hik-audio-console-overlay" role="dialog" aria-modal="false" aria-label="Audio console overlay">
       <div class="hik-storage-terminal-shell hik-audio-terminal-shell">
@@ -5106,7 +5329,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           </div>
           <div class="hik-storage-terminal-actions">
             ${showSpeaker ? `<span class="hik-storage-terminal-badge ${speakerActive ? "is-clear" : ""}">${this.escapeHtml(speakerLabel)}</span>` : ""}
-            ${showMonitor ? `<span class="hik-storage-terminal-badge ${this._sentinelStatusTone(sentinel.streamStatus)}">${this.escapeHtml(sentinel.streamStatus || "idle")}</span>` : ""}
+            ${showMonitor ? `<span role="status" class="hik-storage-terminal-badge ${sentinel.receiving ? "is-clear" : ""}">${this.escapeHtml(sentinel.inputStatus)}</span>` : ""}
             <button type="button" class="hik-video-media-btn" id="hik-audio-console-overlay-close" title="Close audio console" aria-label="Close audio console">
               <ha-icon icon="mdi:close"></ha-icon>
             </button>
@@ -5146,14 +5369,18 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
             ${showMonitor ? `<div class="hik-storage-terminal-card hik-audio-terminal-card">
               <div class="hik-storage-terminal-kicker">Audio monitoring</div>
               ${this.buildMetaGrid([
-                ["Native tap", sentinel.streamStatus || "idle"],
+                ["Audio input", sentinel.inputStatus],
                 ["Profile", sentinel.streamProfile || "active"],
                 ["Source", sentinel.streamSource || "-"],
                 ["Frames", String(sentinel.framesIngested || 0)],
                 ["Samples", String(sentinel.sampleCount || 0)],
                 ["Last audio", sentinel.lastAudio ? this.formatDateTimeLocal(sentinel.lastAudio) : "-"],
               ])}
+              ${commandError ? `<div role="alert" class="hc-warning">${this.escapeHtml(commandError)}</div>` : ""}
               ${sentinel.streamError ? `<div class="hik-audio-note fill"><ha-icon icon="mdi:alert"></ha-icon><span>${this.escapeHtml(sentinel.streamError)}</span></div>` : ""}
+              <div class="hik-audio-note">${sentinel.receiving ? `Input level ${levelPct}% · Peak ${peakPct}%` :
+                streamActive ? "Check that the selected stream has an audio track if samples do not arrive." :
+                "Start monitoring to read camera audio. The speaker can stay muted."}</div>
               <div class="hik-audio-terminal-actions-row">
                 <button type="button" class="hik-btn ${sentinel.streamStatus === "running" || sentinel.streamStatus === "starting" ? "warn" : ""}" id="hik-sentinel-stream-toggle">${sentinel.streamStatus === "running" || sentinel.streamStatus === "starting" ? "Stop monitoring" : "Start monitoring"}</button>
                 <button type="button" class="hik-btn" id="hik-sentinel-recalibrate">Recalibrate</button>
@@ -5163,13 +5390,13 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
               <div class="hik-select-group" style="margin-top:12px;">
                 <div class="hik-select-wrap">
                   <ha-icon icon="mdi:camera-switch"></ha-icon>
-                  <label for="hik-sentinel-profile" style="font-size:12px; opacity:0.8;">Tap stream</label>
+                  <label for="hik-sentinel-profile" style="font-size:12px; opacity:0.8;">Audio stream</label>
                 </div>
                 <div class="hik-select-wrap">
-                  <select id="hik-sentinel-profile" class="hik-select">
-                    <option value="active" ${String(sentinel.streamProfile || "active") === "active" ? "selected" : ""}>Active stream</option>
-                    <option value="main" ${String(sentinel.streamProfile || "") === "main" ? "selected" : ""}>Main-stream</option>
-                    <option value="sub" ${String(sentinel.streamProfile || "") === "sub" ? "selected" : ""}>Sub-stream</option>
+                  <select id="hik-sentinel-profile" class="hik-select" ${streamActive ? 'disabled title="Stop monitoring to change stream"' : ""}>
+                    <option value="active" ${profile === "active" ? "selected" : ""}>Active stream</option>
+                    <option value="main" ${profile === "main" ? "selected" : ""}>Main-stream</option>
+                    <option value="sub" ${profile === "sub" ? "selected" : ""}>Sub-stream</option>
                   </select>
                 </div>
               </div>
@@ -5179,25 +5406,26 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
               <div class="hik-storage-terminal-kicker">classification control</div>
               <div class="hik-audio-terminal-pill-row">
                 <span class="hik-storage-terminal-badge ${sentinel.classifierEnabled ? "is-clear" : ""}">${sentinel.classifierEnabled ? "classifier on" : "classifier off"}</span>
-                <span class="hik-storage-terminal-badge ${sentinel.gunshotActive ? "is-alert" : ""}">${sentinel.gunshotActive ? "gunshot active" : "no gunshot"}</span>
-                <span class="hik-storage-terminal-badge ${classifierBadgeClass}">${classifierBadgeLabel}</span>
+                ${sentinel.gunshotActive ? '<span class="hik-storage-terminal-badge is-alert">gunshot active</span>' : ""}
+                ${sentinel.classifierEnabled ? `<span class="hik-storage-terminal-badge">${sentinel.runtime}</span>` : ""}
+                ${sentinel.classifierAccepted ? '<span class="hik-storage-terminal-badge">Last result accepted</span>' : ""}
               </div>
+              ${sentinel.fallback ? '<div class="hc-warning" role="status">YAMNet unavailable. Using the built-in audio classifier.</div>' : ""}
               ${this.buildMetaGrid([
-                ["Label", sentinel.label || "-"],
-                ["Confidence", `${confidencePct}%`],
+                ["Last label", sentinel.label || "-"],
+                ["Last confidence", sentinel.label === "-" ? "–" : `${confidencePct}%`],
                 ["Threshold", `${thresholdPct}%`],
                 ["Last event", sentinel.lastEvent || "-"],
                 ["Last gunshot", sentinel.lastGunshot ? this.formatDateTimeLocal(sentinel.lastGunshot) : "-"],
                 ["Calibration", `${sentinel.calibrationProfile || "balanced"} (${Math.round((sentinel.calibrationScore || 0) * 100)}%)`],
               ])}
-              <label class="hc-confidence">Confidence · ${confidencePct}%
+              ${sentinel.label === "-" ? "" : `<label class="hc-confidence">Last confidence · ${confidencePct}%
                 <meter min="0" max="100" value="${confidencePct}"></meter>
-              </label>
+              </label>`}
               <label class="hik-audio-slider">
                 <span>Classifier threshold <output for="hik-sentinel-threshold">${thresholdPct}%</output></span>
                 <input id="hik-sentinel-threshold" type="range" min="10" max="99" step="1" value="${thresholdPct}">
               </label>
-              <div class="hik-audio-meter-caption">Level ${levelPct}% · Peak ${peakPct}%</div>
               <div class="hik-audio-terminal-actions-row">
                 <button type="button" class="hik-btn" id="hik-sentinel-classifier-toggle">${sentinel.classifierEnabled ? "Disable classifier" : "Enable classifier"}</button>
                 <button type="button" class="hik-btn" id="hik-sentinel-calibration-preset">${sentinel.calibrationProfile === "quiet" ? "Quiet preset" : sentinel.calibrationProfile === "noisy" ? "Noisy preset" : "Balanced preset"}</button>
@@ -5475,9 +5703,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
   _getMotionActiveChannels() {
     const active = [];
     for (const cam of this.cameras || []) {
-      const refs = this.refsForChannel(cam);
-      const motionEntity = refs.motion ? this.getEntity(refs.motion) : null;
-      if (motionEntity?.state === "on") active.push(this._cameraKey(cam));
+      if (this._cameraHasMotion(cam)) active.push(this._cameraKey(cam));
     }
     return active;
   }
@@ -5553,25 +5779,24 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     this._updateGridAudioFocus();
     const secondary = cameras.filter(cam => cam !== focusCam);
     const renderTile = (gridCam, focused = false) => {
-      const refs = this.refsForChannel(gridCam);
-      const motionEntity = refs.motion ? this.getEntity(refs.motion) : null;
-      const onlineEntity = refs.online ? this.getEntity(refs.online) : null;
+      const motionEntity = this.getEntity(this.findEntityForChannel(gridCam.channel, "motion", gridCam));
+      const onlineEntity = this.getEntity(this.findEntityForChannel(gridCam.channel, "online", gridCam));
       const motionActive = motionEntity?.state === "on";
       const online = onlineEntity ? onlineEntity.state === "on" : true;
+      const name = this.escapeHtml(gridCam.name || `Camera ${gridCam.channel}`);
+      const channel = this.escapeHtml(String(gridCam.channel).padStart(2, "0"));
+      const label = `CH ${channel} · ${name}${motionActive ? ", Motion" : ""}${online ? "" : ", Offline"}`;
       return `
-        <div class="hik-grid-tile ${focused ? "focused promoted" : "secondary"} ${motionActive ? "motion" : ""}" data-grid-focus="${this.escapeHtml(this._cameraKey(gridCam))}" title="${this.escapeHtml(gridCam.name || `Camera ${gridCam.channel}`)}" role="button" tabindex="0">
+        <div class="hik-grid-tile ${focused ? "focused promoted" : "secondary"} ${motionActive ? "motion" : ""}" data-grid-focus="${this.escapeHtml(this._cameraKey(gridCam))}" title="${label}" aria-label="${label}" aria-pressed="${focused}" role="button" tabindex="0">
           <div class="hik-grid-media-host" id="hik-grid-host-${this.escapeHtml(this._cameraKey(gridCam))}"></div>
-          <div class="hik-grid-tile-overlay">
-            <span class="hik-video-badge live-state"><ha-icon icon="mdi:cctv"></ha-icon>${this.escapeHtml(gridCam.name || `Camera ${gridCam.channel}`)}</span>
-            ${focused ? `<span class="hik-video-badge paused"><ha-icon icon="mdi:star-four-points-outline"></ha-icon>Focused</span>` : ""}
-            ${(focused && this._gridManualFocusUntil > Date.now()) ? `<span class="hik-video-badge paused"><ha-icon icon="mdi:lock"></ha-icon>Locked</span>` : ""}
+          ${focused ? `<div class="hik-grid-tile-overlay">
+            <span class="hik-video-badge live-state"><ha-icon icon="mdi:cctv"></ha-icon>CH ${channel} · ${name}</span>
+            ${this._gridManualFocusUntil > Date.now() ? '<span class="hik-video-badge paused"><ha-icon icon="mdi:lock"></ha-icon>Locked</span>' : ""}
             ${motionActive ? `<span class="hik-video-badge recording"><ha-icon icon="mdi:motion-sensor"></ha-icon>Motion</span>` : ""}
             ${!online ? `<span class="hik-video-badge paused"><ha-icon icon="mdi:lan-disconnect"></ha-icon>Offline</span>` : ""}
-          </div>
-          <div class="hik-grid-tile-footer ${focused ? "focused" : ""}">
-            <span>CH ${this.escapeHtml(String(gridCam.channel))}</span>
-            <span>${focused ? "Primary view" : "Tap to focus"}</span>
-          </div>
+          </div>` : `<div class="hc-tile-label"><strong>${channel}</strong><span>${name}</span>
+            ${motionActive ? '<ha-icon icon="mdi:motion-sensor"></ha-icon>' : ""}
+            ${!online ? '<ha-icon icon="mdi:lan-disconnect"></ha-icon>' : ""}</div>`}
         </div>`;
     };
     return `
@@ -5752,6 +5977,16 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     </section>`;
   }
 
+  _setRecentTime(minutes) {
+    const state = this.getPlaybackState();
+    if (state.requestBusy || ![5,15,60].includes(minutes)) return;
+    const instant = Math.floor(Date.now()/1000)*1000 - minutes*60000;
+    state.quickInstant = new Date(instant).toISOString();
+    state.currentTime = state.pendingTime = this.formatDateTimeLocal(instant);
+    state.seekToken = null;
+    this.render();
+  }
+
   _renderRecording(attrs, state, choices, active) {
     const start = Date.parse(attrs.playback_clip_start_time);
     const end = Date.parse(attrs.playback_clip_end_time);
@@ -5772,6 +6007,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         <input type="range" id="hc-timeline" min="${start}" max="${end-1000}" step="1000" value="${cursor}" aria-valuetext="${clock(cursor)}">
         <div class="hc-row hc-secondary"><span>${clock(start)}</span><span>${clock(end)}</span></div>
       </div>` : ""}
+      <div class="hc-recent" role="group" aria-label="Set start time">
+        ${[5,15,60].map(n => `<button type="button" class="hc-action" id="hc-ago-${n}" data-ago="${n}" ${busy ? "disabled" : ""}>${n === 60 ? "1 hr" : n + " min"} ago</button>`).join("")}
+      </div>
       <div class="hc-fields">
         <label>Start time<input id="hik-playback-time-overlay" type="datetime-local" step="1" value="${this.escapeHtml(state.currentTime || "")}"></label>
         <label>Jump<select id="hik-playback-preset-overlay">${choices.map(v=>`<option value="${v}" ${Number(state.preset)===v?"selected":""}>${this.escapeHtml(this.formatPlaybackPreset(v))}</option>`).join("")}</select></label>
@@ -5781,8 +6019,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         ${action("hik-playback-back-overlay","rewind","−"+jump,{disabled:busy})}
         ${active ? state.paused ? action("hik-playback-resume-overlay","play","Resume",{disabled:busy}) : action("hik-playback-pause-overlay","pause","Pause",{disabled:busy}) : ""}
         ${action("hik-playback-forward-overlay","fast-forward","+"+jump,{disabled:busy})}
-        ${action("hik-playback-start-overlay","play-circle-outline",active ? "Go to time" : "Play",{disabled:busy})}
-        ${action("hik-playback-stop-overlay","cctv","Return to live",{style:"hc-primary"})}
+        ${action("hik-playback-start-overlay","play-circle-outline",active ? "Go to time" : "Play",{disabled:busy,style:active ? "" : "hc-primary"})}
+        ${action("hik-playback-stop-overlay","cctv","Return to live",{style:active ? "hc-primary" : ""})}
       </div>
     </section>`;
   }
@@ -5847,9 +6085,11 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     }
     this._captureDebugViewState?.();
     if (!this._hass) return;
+    window.clearTimeout(this._audioFreshnessTimer);
     const focused = this.getRootNode?.()?.activeElement;
     const focusId = this.contains?.(focused) ? focused?.id : "";
-    const searchCursor = focusId === "hc-debug-search" ? focused.selectionStart : null;
+    const searchCursor = ["hc-debug-search","hc-find"].includes(focusId) ? focused.selectionStart : null;
+    const listOffset = this.querySelector(".hc-options")?.scrollTop || 0;
     const chipOffset = this.querySelector(".hc-cameras")?.scrollLeft || 0;
     const cameras = this.cameras || [];
     if (this._gridMode && cameras.length < 2) {
@@ -5867,11 +6107,26 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       this._videoSignature = null;
       if (this._videoCard || this._videoMount) this._cleanupVideoCard();
       this._cleanupGridVideoCards();
-      const message = cameras.length ? "Selected camera unavailable. Choose another camera." : "Waiting for cameras. Check the integration and camera configuration.";
-      this.innerHTML = `<ha-card><div style="padding:16px">
-        <strong>${this.escapeHtml(this.config.title === "ha-hikvision-bridge-card" ? "Cameras" : this.config.title)}</strong><p role="status">${message}</p>
-        ${cameras.map((item, i) => `<button type="button" style="min-height:44px" data-choose-camera="${i}">${this.escapeHtml(item.name || item.camera_entity)} (${this.escapeHtml(item.camera_entity)})</button>`).join(" ")}
-      <button type="button" id="hc-refresh" style="min-height:44px">Retry</button></div></ha-card>`;
+      this._pickerOpen = false;
+      this._pickerQuery = "";
+      this._lastStripKey = null;
+      const missing = this._unavailableCameras();
+      const message = cameras.length ? "Selected camera unavailable. Choose another camera." :
+        missing.some(c => c.reason === "Not loaded") ? "Home Assistant has saved cameras that did not load. Check Camera errors in Settings → System → Logs." :
+        missing.length ? "No cameras available. Check the recorder connection." : "Waiting for cameras. Check the integration and camera configuration.";
+      this.innerHTML = `<ha-card><div class="hc-empty">
+        <style>
+          .hc-empty { padding:18px; color:var(--primary-text-color); text-align:center; overflow-wrap:anywhere; }
+          .hc-empty>ha-icon { display:block; margin:0 auto 8px; --mdc-icon-size:30px; color:var(--secondary-text-color); }
+          .hc-empty p { color:var(--secondary-text-color); margin:6px auto 12px; max-width:44ch; }
+          .hc-empty button { min-height:44px; margin:3px; border-radius:12px; background:var(--secondary-background-color);
+            color:inherit; padding:8px 12px; border:1px solid var(--divider-color); font:inherit; cursor:pointer; }
+        </style>
+        <ha-icon icon="mdi:video-off-outline"></ha-icon>
+        <strong>${this.escapeHtml(this.config.title === "ha-hikvision-bridge-card" ? "Cameras" : this.config.title)}</strong>
+        <p role="status">${message}</p>
+        ${cameras.map((item,i) => `<button type="button" data-choose-camera="${i}" title="${this.escapeHtml(item.camera_entity)}">CH ${this.escapeHtml(item.channel)} · ${this.escapeHtml(item.name || item.camera_entity)}</button>`).join("")}
+        <button type="button" id="hc-refresh">Retry</button></div></ha-card>`;
       this.querySelector("#hc-refresh")?.addEventListener("click", () => this.render());
       this.querySelectorAll("[data-choose-camera]").forEach(button => {
         button.onclick = () => this._selectKnownCamera(cameras[Number(button.dataset.chooseCamera)]);
@@ -5994,6 +6249,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const talkActive = this._talkHoldActive || this._talkRequested;
     const miniMicAvailable = isMiniMode && !playbackActive && talkAvailable;
     const showMiniActionBar = isMiniMode && !this._gridMode && !playbackActive && !this._playbackOverlayVisible;
+    const miniPtz = showMiniActionBar && this.config.show_controls !== false;
+    const miniPtzOpen = miniPtz && ptz && this._controlsVisible;
 
     const streamModeOverlayContent = this.config.show_stream_mode_info !== false && this._videoAccessoryPanel === "stream_mode" ? `
       <div class="hik-storage-terminal-overlay" role="dialog" aria-modal="false" aria-label="Stream mode info overlay">
@@ -6808,7 +7065,6 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
             font:inherit; font-weight:550; cursor:pointer; --mdc-icon-size:21px;
             transition:background .15s ease,border-color .15s ease; }
           .hc-shell .hc-action:not(:has(span)),.hc-pad button,.hc-controls .lens-btn { padding:6px; }
-          .hc-cameras .hc-action { white-space:nowrap; max-width:100%; overflow:hidden; text-overflow:ellipsis; flex:none; }
           .hc-shell button:disabled { opacity:.48; cursor:default; }
           .hc-shell button:not(:disabled):hover { border-color:var(--hik-accent); }
           .hc-shell :is(.hc-action[aria-pressed="true"],.hc-action.hc-primary) {
@@ -6830,6 +7086,35 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-shell .hik-video-accessory-wrap { position:relative; margin:0; }
           .hc-shell .hik-debug-dashboard :is(input,button) { min-height:44px; }
           .hc-shell .hik-video-block.is-mini:focus-within :is(.hik-video-media-overlay,.hik-video-ptz-overlay) { opacity:1; }
+          /* The mini pad has an explicit switch. Invisible controls must never intercept taps. */
+          .hc-shell .is-mini .hik-video-ptz-overlay[hidden] { display:none !important; }
+          .hc-shell .is-mini .hik-video-ptz-overlay:not([hidden]),
+          .hc-shell .is-mini .hik-video-media-overlay:has(#hik-mini-ptz) { opacity:1; transform:none; z-index:6; }
+          .hc-shell .is-mini .hik-video-ptz-surface { inset:6px 10px 58px; --pad-size:clamp(34px,9cqw,44px); }
+          .hc-shell .is-mini .hik-video-ptz-pad { top:50%; bottom:auto; transform:translateY(-50%);
+            grid-template-columns:repeat(3,var(--pad-size)); gap:3px; }
+          .hc-shell .is-mini .hik-video-zoom-rail { width:auto; padding:3px; gap:2px; border-radius:24px; }
+          .hc-shell .is-mini .hik-video-zoom-track { height:12px; }
+          .hc-shell .is-mini :is(.hik-video-ptz-btn,.hik-video-zoom-btn) {
+            min-width:var(--pad-size); width:var(--pad-size); min-height:var(--pad-size); height:var(--pad-size);
+            border-radius:50%; padding:0; background:rgba(10,16,23,.72); color:white; }
+          .hc-shell .is-mini :is(.hik-video-ptz-btn,.hik-video-zoom-btn) ha-icon { --mdc-icon-size:21px; }
+          .hc-shell .is-mini .hik-video-media-bottom.is-mini-actions {
+            gap:4px; padding:3px; bottom:0; border-radius:24px; max-width:100%; background:rgba(10,16,23,.68); }
+          .hc-shell .is-mini .hik-video-media-bottom.is-mini-actions .hik-video-media-btn {
+            width:clamp(32px,9cqw,40px); height:clamp(32px,9cqw,40px); padding:0; border-radius:24px; }
+          .hc-shell .is-mini .is-mini-actions #hik-mini-ptz {
+            width:auto; min-width:52px; padding:0 10px; font-size:12px; font-family:inherit; font-weight:700;
+            color:white; gap:4px; display:inline-flex; align-items:center; justify-content:center; }
+          .hc-shell .is-mini #hik-mini-ptz[aria-expanded="true"] { background:#f1f6ff; color:#101c29; }
+          .hc-shell .is-mini #hik-mini-ptz ha-icon { color:inherit; }
+          .hc-mini-help { position:absolute; bottom:54px; inset-inline:0; background:rgba(10,16,23,.9); color:white;
+            padding:8px 12px; border-radius:12px; font-size:13px; max-height:60%; overflow:auto; pointer-events:auto; }
+          @container hik-card (max-width:340px) {
+            .hc-shell .is-mini #hik-mini-ptz ha-icon { display:none; }
+            .hc-shell .is-mini .is-mini-actions #hik-mini-ptz { min-width:42px; padding:0 6px; }
+            .hc-shell .is-mini .hik-video-media-bottom.is-mini-actions { gap:2px; }
+          }
           .hc-shell .hc-warning button { min-height:44px; }
           .hc-shell .hik-video-block { width:100%; }
           .hc-feed,.hc-media { position:absolute; z-index:4; color:white; background:rgba(12,20,32,.8); border-radius:12px; }
@@ -6926,12 +7211,67 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           }
           @container hik-card (max-width:380px) {
             .hc-shell { padding:8px; }
-            .hc-shell .hc-header { flex-direction:column; align-items:stretch; }
-            .hc-header .hc-heading { flex:auto; }
-            .hc-header .hc-pair { justify-content:space-between; }
             .hc-nav { gap:4px; }
             .hc-shell .hc-sheet,.hc-shell .hc-dock { padding:8px; }
             .hc-shell .hc-action { font-size:12px; }
+          }
+          .hc-shell .hc-header { gap:8px 12px; }
+          .hc-title { display:flex; align-items:center; gap:8px; }
+          .hc-heading strong { line-height:1.25; }
+          .hc-state { display:inline-flex; align-items:center; gap:5px; padding:3px 8px; font-weight:600;
+            border-radius:20px; background:color-mix(in srgb,currentColor 10%,transparent); font-size:12px; white-space:nowrap; flex:none; }
+          .hc-state::before { content:""; width:6px; height:6px; background:currentColor; border-radius:50%; }
+          .hc-meta { display:flex; flex-wrap:wrap; align-items:center; margin-top:4px; gap:3px 0; }
+          .hc-meta span+span::before { content:"·"; margin:0 6px; }
+          .hc-shell .hc-view-switch { gap:0; background:var(--hc-layer); border-radius:14px; flex-wrap:nowrap; }
+          .hc-shell .hc-view-switch button:not([aria-pressed="true"]) { background:transparent; border-color:transparent; }
+          .hc-switch { display:grid; align-items:center; grid-template-columns:auto minmax(0,1fr); gap:10px; }
+          .hc-picker [hidden] { display:none !important; }
+          .hc-shell .hc-browse { font-size:13px; padding-inline:10px; }
+          .hc-shell .hc-browse[aria-expanded="true"] { border-color:var(--hik-accent); background:var(--hc-tint); }
+          .hc-shell .hc-missing { display:flex; align-items:center; gap:4px; width:fit-content; min-height:44px; font:inherit;
+            color:var(--hc-warning); background:none; border:none; cursor:pointer; --mdc-icon-size:18px; }
+          .hc-shell .hc-cameras .hc-action { white-space:nowrap; max-width:min(100%,230px); flex:none; padding:6px 12px 6px 7px; font-size:13px; }
+          .hc-number { display:inline-grid; place-items:center; min-width:28px; min-height:28px; padding:0 4px;
+            border-radius:8px; font-size:12px; font-weight:700; font-variant-numeric:tabular-nums; flex:none;
+            background:color-mix(in srgb,var(--hc-ink) 8%,transparent); color:var(--hc-muted); }
+          .hc-picker [aria-pressed="true"] .hc-number { background:var(--hc-ink); color:var(--hc-bg); }
+          .hc-cam-label,.hc-cam-label small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+          .hc-cam-label small { display:block; font-weight:400; color:var(--hc-muted); }
+          .hc-shell .hc-picker .hc-motion { --mdc-icon-size:18px; color:var(--hc-warning); flex:none; }
+          .hc-directory { display:grid; gap:10px; margin-top:10px; padding:12px; border-radius:16px;
+            border:1px solid var(--hc-line); background:var(--hc-layer); }
+          .hc-find { display:flex; align-items:center; gap:8px; flex:1; min-height:44px; padding:0 10px; background:var(--hc-bg);
+            border:1px solid var(--hc-line); border-radius:12px; color:var(--hc-muted); --mdc-icon-size:20px; }
+          .hc-find:focus-within { border-color:var(--hik-accent); }
+          .hc-find input[type="search"] { width:100%; padding:6px 0; background:none; color:var(--hc-ink); outline:none; border:0; font-size:16px; }
+          .hc-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));
+            gap:6px; max-height:234px; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; }
+          .hc-options:has(.hc-option:not([hidden])) { padding:4px; margin:-4px; }
+          .hc-shell .hc-option { background:var(--hc-bg); text-align:start; justify-content:flex-start; gap:8px; padding:8px; min-height:50px; }
+          .hc-shell .hc-option:disabled { opacity:1; color:var(--hc-muted); background:transparent; border-style:dashed; }
+          .hc-option-state { display:flex; align-items:center; gap:4px; margin-inline-start:auto; color:var(--hc-muted); font-size:12px; flex:none; }
+          .hc-option:disabled .hc-option-state { color:var(--hc-warning); }
+          .hc-shell .hc-recent { display:flex; gap:6px; flex-wrap:wrap; }
+          .hc-shell .hc-recent button { flex:1 0 auto; font-size:13px; min-height:44px; padding:6px 8px; }
+          .hc-shell .hik-grid-tile.secondary .hc-tile-label { position:absolute; inset:auto 0 0; display:flex; align-items:center;
+            padding:18px 8px 6px; gap:6px; color:white; font-size:12px; background:linear-gradient(transparent,rgba(0,0,0,.84)); pointer-events:none; }
+          .hc-tile-label strong { font-variant-numeric:tabular-nums; flex:none; }
+          .hc-tile-label ha-icon { color:#ffcc72; --mdc-icon-size:17px; flex:none; }
+          .hc-tile-label span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+          @container hik-card (max-width:460px) {
+            .hc-shell .hc-header { flex-wrap:nowrap; flex-direction:row; align-items:center; }
+            .hc-header .hc-heading { flex:1; }
+            .hc-title { flex-wrap:wrap; gap:4px 6px; }
+            .hc-heading strong { font-size:17px; }
+            .hc-meta { font-size:12px; }
+            .hc-shell .hc-view-switch { flex:none; }
+            .hc-directory { padding:8px; }
+            .hc-shell .hc-browse { padding-inline:8px; }
+          }
+          @container hik-card (max-width:335px) {
+            .hc-shell .hc-header { flex-direction:column; align-items:stretch; }
+            .hc-view-switch button { flex:1; }
           }
           @media (prefers-reduced-motion:reduce) {
             .hc-card *, .hc-card *::before, .hc-card *::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; }
@@ -6945,29 +7285,29 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           ${!isMiniMode && (showTitleBar || showStatusPillsRow || cameras.length > 1) ? `
             <header class="hc-row hc-header">
               <div class="hc-heading">
-                ${showTitleBar ? `${customTitle ? `<div class="hc-secondary">${this.escapeHtml(customTitle)}</div>` : ""}
-                <strong>${this.escapeHtml(cameraName)}</strong>` : ""}
-                ${showStatusPillsRow ? `<div class="hc-secondary">
-                  <span class="${online ? "hc-good" : "hc-warn"}">● ${online ? "Online" : "Offline"}</span>
-                  ${recorder ? ` · ${this.escapeHtml(recorder)}` : ""} · CH ${this.escapeHtml(cameraInfoChannel)}
-                  · ${this.escapeHtml(videoMethod)} · ${this.escapeHtml(streamProfileLabel)}
+                ${showTitleBar && customTitle ? `<div class="hc-secondary">${this.escapeHtml(customTitle)}</div>` : ""}
+                <div class="hc-title">
+                  ${showTitleBar ? `<strong>${this.escapeHtml(cameraName)}</strong>` : ""}
+                  ${showStatusPillsRow ? `<span class="hc-state ${online ? "hc-good" : "hc-warn"}">${online ? "Online" : "Offline"}</span>` : ""}
+                </div>
+                ${showStatusPillsRow ? `<div class="hc-secondary hc-meta">
+                  <span>CH ${this.escapeHtml(cameraInfoChannel.padStart(2,"0"))}</span>
+                  ${recorder ? `<span>${this.escapeHtml(recorder)}</span>` : ""}
+                  <span>${this.escapeHtml(videoMethod)}</span><span>${this.escapeHtml(streamProfileLabel)}</span>
                 </div>` : ""}
               </div>
-              ${cameras.length > 1 ? `<div class="hc-pair">
+              ${cameras.length > 1 ? `<div class="hc-pair hc-view-switch">
                 ${action("hik-overlay-cycle-prev","chevron-left","Previous camera",{iconOnly:true})}
                 ${action("hik-overlay-grid-toggle","view-grid-outline","Grid view",{iconOnly:true,active:this._gridMode})}
                 ${action("hik-overlay-cycle-next","chevron-right","Next camera",{iconOnly:true})}
               </div>` : ""}
             </header>` : ""}
-          ${showCameraChips && cameras.length > 1 ? `<div class="hc-cameras" role="group" aria-label="Cameras">
-            ${cameras.map((item,i) => `<button class="hc-action" type="button" id="hc-camera-${i}"
-              data-cam="${i}" aria-pressed="${i===this.selected}">${this.escapeHtml(item.name || `Camera ${item.channel}`)}</button>`).join("")}
-          </div>` : ""}
+          ${showCameraChips ? this._renderCameraPicker(cameras, this._unavailableCameras()) : ""}
                 <div class="hik-video-block ${playbackActive ? "is-playback" : "is-live"} ${isMiniMode ? "is-mini" : ""}"${miniVideoBlockAttrs}>
                   ${this._gridMode ? this._renderGridView() : `<div id="hikvision-video-host"></div>`}
                   ${isMiniMode ? `
                   ${(!this._gridMode && !playbackActive && !this._playbackOverlayVisible && allowControls) ? `
-                    <div class="hik-video-ptz-overlay ${online && !this._returningHome ? "is-ready" : "is-disabled"} ${(this._videoAccessoryPanel === "alarm" || this._videoAccessoryPanel === "storage") ? "is-suppressed" : ""}" aria-label="PTZ video overlay">
+                    <div class="hik-video-ptz-overlay ${online && !this._returningHome ? "is-ready" : "is-disabled"}" role="group" aria-label="PTZ video overlay" ${miniPtzOpen ? "" : "hidden"}>
                       <div class="hik-video-ptz-surface">
                         <div class="hik-video-ptz-pad">
                           <div></div>
@@ -7004,8 +7344,12 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
                     </div>
                   ` : ""}
                   <div class="hik-video-media-overlay">
+                    ${miniPtz && !ptz ? `<div class="hc-mini-help" role="status" hidden>PTZ unavailable. ${this.escapeHtml(ptzUnsupportedReason || "The bridge has not confirmed PTZ support for this channel.")}</div>` : ""}
                     ${showMiniActionBar ? `
                       <div class="hik-video-media-bottom is-mini-actions" role="toolbar" aria-label="Mini video actions">
+                        ${miniPtz ? `<button type="button" id="hik-mini-ptz" class="hik-video-media-btn"
+                          aria-label="${ptz ? "PTZ controls" : "Why PTZ is unavailable"}" aria-expanded="${miniPtzOpen}">
+                          <ha-icon icon="mdi:${ptz ? "axis-arrow" : "information-outline"}"></ha-icon>PTZ</button>` : ""}
                         <button type="button" class="hik-video-media-btn ${this._speakerEnabled ? "is-enabled" : ""}" id="hik-mini-speaker-toggle" title="${this._speakerEnabled ? "Mute speaker" : "Enable speaker"}" aria-label="${this._speakerEnabled ? "Mute speaker" : "Enable speaker"}" aria-pressed="${this._speakerEnabled ? "true" : "false"}">
                           <ha-icon icon="${this._speakerEnabled ? "mdi:volume-high" : "mdi:volume-off"}"></ha-icon>
                         </button>
@@ -7067,9 +7411,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
               ${showMiniCameraPills ? `
                 <div class="hik-mini-camera-pill-row" role="tablist" aria-label="Mini camera selector">
                   ${cameras.map((cameraItem, index) => {
-                    const miniRefs = this.refsForChannel(cameraItem);
-                    const motionActive = miniRefs.motion ? this.alarmOn(miniRefs.motion) : false;
-                    const onlineActive = miniRefs.online ? this.alarmOn(miniRefs.online) : false;
+                    const motionActive = this._cameraHasMotion(cameraItem);
+                    const onlineId = this.findEntityForChannel(cameraItem.channel, "online", cameraItem);
+                    const onlineActive = onlineId ? this.alarmOn(onlineId) : this.getEntity(cameraItem.camera_entity)?.attributes?.online === true;
                     const label = this.escapeHtml(cameraItem.name || `Camera ${cameraItem.channel}`);
                     return `
                       <button
@@ -7082,7 +7426,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
                         title="${label}"
                       >
                         <span class="hik-mini-camera-pill-dot ${onlineActive ? "is-online" : ""} ${motionActive ? "is-motion" : ""}" aria-hidden="true"></span>
-                        <span class="hik-mini-camera-pill-label">${label}</span>
+                        <span class="hik-mini-camera-pill-label">${this.escapeHtml(String(cameraItem.channel).padStart(2,"0"))} · ${label}</span>
                       </button>
                     `;
                   }).join("")}
@@ -7099,11 +7443,13 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     this._bindMiniOverlayInteractions();
     this._syncMiniCameraCycle({ playbackActive });
 
+    this._bindCameraPicker(listOffset);
     const strip = this.querySelector(".hc-cameras");
     if (strip) {
       strip.scrollLeft = chipOffset;
       const chip = strip.querySelector('[aria-pressed="true"]');
-      if (chip) {
+      if (chip && this._lastStripKey !== this._selectedKey) {
+        this._lastStripKey = this._selectedKey;
         const delta = chip.getBoundingClientRect().left - strip.getBoundingClientRect().left;
         if (delta < 0 || delta + chip.offsetWidth > strip.clientWidth) strip.scrollLeft += delta;
       }
@@ -7131,7 +7477,10 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       const handler = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
+        const inList = !!btn.closest(".hc-directory");
+        if (this._pickerOpen) this.querySelector("#hc-close-list")?.click();
         this._selectKnownCamera(cameras[Number(btn.dataset.cam)]);
+        if (inList) this.querySelector("#hc-browse")?.focus({preventScroll:true});
       };
       btn.addEventListener("click", handler);
     });
@@ -7324,29 +7673,28 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const holdTalkBtn = this.querySelector("#hik-talk-hold");
     if (holdTalkBtn) this._bindHoldTalkButton(holdTalkBtn);
 
+    this.querySelector("#hik-sentinel-profile")?.addEventListener("change", ev => {
+      this._audioProfile = {key:this._selectedKey, value:ev.target.value};
+    });
     this.querySelector("#hik-sentinel-stream-toggle")?.addEventListener("click", async (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       const refs = this.selectedCamera ? this.refsForChannel(this.selectedCamera) : {};
       const state = this._getAudioSentinelState(refs);
-      if (state.streamStatus === "running" || state.streamStatus === "starting") {
-        await this._callAudioSentinelService("audio_stop_stream");
-      } else {
-        const profile = this.querySelector("#hik-sentinel-profile")?.value || "active";
-        await this._callAudioSentinelService("audio_start_stream", { profile, classifier: true });
-      }
+      const profile = this.querySelector("#hik-sentinel-profile")?.value || "active";
+      await this._toggleAudioStream(state, profile);
     });
     this.querySelector("#hik-sentinel-classifier-toggle")?.addEventListener("click", async (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       const refs = this.selectedCamera ? this.refsForChannel(this.selectedCamera) : {};
       const state = this._getAudioSentinelState(refs);
-      await this._callAudioSentinelService(state.classifierEnabled ? "audio_disable_classifier" : "audio_enable_classifier");
+      await this._runAudioAction(state.classifierEnabled ? "audio_disable_classifier" : "audio_enable_classifier");
     });
     this.querySelector("#hik-sentinel-recalibrate")?.addEventListener("click", async (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      await this._callAudioSentinelService("audio_recalibrate");
+      await this._runAudioAction("audio_recalibrate");
     });
     this.querySelector("#hik-sentinel-calibration-preset")?.addEventListener("click", async (ev) => {
       ev.preventDefault();
@@ -7354,7 +7702,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       const refs = this.selectedCamera ? this.refsForChannel(this.selectedCamera) : {};
       const state = this._getAudioSentinelState(refs);
       const nextPreset = state.calibrationProfile === "balanced" ? "quiet" : (state.calibrationProfile === "quiet" ? "noisy" : "balanced");
-      await this._callAudioSentinelService("audio_apply_calibration", { preset: nextPreset });
+      await this._runAudioAction("audio_apply_calibration", { preset: nextPreset });
     });
     this.querySelector("#hik-sentinel-capture-clip")?.addEventListener("click", async (ev) => {
       ev.preventDefault();
@@ -7366,7 +7714,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     });
     this.querySelector("#hik-sentinel-threshold")?.addEventListener("change", async (ev) => {
       const value = Math.max(0.1, Math.min(0.99, Number(ev.target?.value || 70) / 100));
-      await this._callAudioSentinelService("audio_set_threshold", { classifier_threshold: value });
+      await this._runAudioAction("audio_set_threshold", { classifier_threshold: value });
     });
     this.querySelector("#hik-talk-toggle")?.addEventListener("click", (ev) => this._handleTalkToggle(ev));
     const holdTalkOverlayBtn = this.querySelector("#hik-talk-hold-overlay");
@@ -7400,21 +7748,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         ev.preventDefault();
         ev.stopPropagation();
         const channel = ev.currentTarget?.getAttribute("data-grid-focus") || "";
-        const cams = this.cameras || [];
-        const idx = cams.findIndex(item => this._cameraKey(item) === channel);
-        if (idx >= 0) {
-          this.stopMove();
-          this.selected = idx;
-          this._gridFocusChannel = String(channel);
-          this._gridPendingFocusChannel = null;
-          if (this._gridFocusTransitionTimer) {
-            clearTimeout(this._gridFocusTransitionTimer);
-            this._gridFocusTransitionTimer = null;
-          }
-          this._gridManualFocusUntil = Date.now() + 45000;
-          this.render();
-          setTimeout(() => this._updateGridAudioFocus(), 0);
-        }
+        const target = this.cameras.find(item => this._cameraKey(item) === channel);
+        this._selectKnownCamera(target, "grid");
       };
       btn.addEventListener("click", focusHandler);
       btn.addEventListener("keydown", (ev) => {
@@ -7450,6 +7785,28 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       this._runPlayback(() => this.startPlayback(new Date(Number(ev.target.value)).toISOString()));
     });
 
+    const miniToggle = this.querySelector("#hik-mini-ptz");
+    if (miniToggle) {
+      const panel = this.querySelector(ptz ? ".hik-video-ptz-overlay" : ".hc-mini-help");
+      const setOpen = open => {
+        if (ptz) {
+          if (!open) this.stopMove();
+          this._controlsVisible = open;
+        }
+        panel.hidden = !open;
+        miniToggle.setAttribute("aria-expanded", String(open));
+      };
+      miniToggle.onclick = ev => {
+        ev.stopPropagation();
+        setOpen(panel.hidden);
+      };
+      this.querySelector(".hik-video-block").addEventListener("keydown", ev => {
+        if (ev.key !== "Escape" || panel.hidden) return;
+        ev.stopPropagation();
+        setOpen(false);
+        miniToggle.focus({preventScroll:true});
+      });
+    }
     this.querySelectorAll(".hik-video-ptz-overlay .ptz-btn, .hc-pad .ptz-btn").forEach((btn) => {
       const pan = Number(btn.dataset.pan);
       const tilt = Number(btn.dataset.tilt);
@@ -7560,10 +7917,14 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     this.querySelector("#hik-playback-resume-overlay")?.addEventListener("click", () => this._runPlayback(() => this.resumePlayback()));
     this._bindPlaybackSeekHold(this.querySelector("#hik-playback-back-overlay"), -1);
     this._bindPlaybackSeekHold(this.querySelector("#hik-playback-forward-overlay"), 1);
+    this.querySelectorAll("[data-ago]").forEach(btn => {
+      btn.onclick = () => this._setRecentTime(Number(btn.dataset.ago));
+    });
     const playbackTimeOverlay = this.querySelector("#hik-playback-time-overlay");
     const updatePlaybackTimeOverlay = (ev) => {
       const state = this.getPlaybackState();
       const nextValue = this.formatDateTimeLocal(ev?.target?.value || state.currentTime || this.formatDateTimeLocal()) || "";
+      state.quickInstant = null;
       state.seekToken = null;
       state.currentTime = nextValue;
       state.pendingTime = nextValue;
@@ -7810,7 +8171,7 @@ class HikvisionPTZCardEditor extends HTMLElement {
                 <option value="always" ${controlsMode === "always" ? "selected" : ""}>Always show controls</option>
                 <option value="toggle" ${controlsMode === "toggle" ? "selected" : ""}>Open with PTZ</option>
               </select>
-            `, "Choose whether PTZ starts open on the full card.")}
+            `, "Choose whether PTZ starts open on full and mini cards.")}
             ${this._field("card_mode", "Card mode", `
               <select id="card_mode" style="width:100%;">
                 <option value="full" ${cardMode === "full" ? "selected" : ""}>Full card</option>
