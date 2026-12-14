@@ -20,7 +20,7 @@ jobs:
     needs: unit
     if: >-
       github.event_name == 'push' && github.repository == 'skstussy/ha-hikvision-bridge-card' &&
-      github.ref == 'refs/heads/main' && github.event.before == 'b6ce17c56d7bf77a9315a3cd35edda82a88123db'
+      github.ref == 'refs/heads/main' && github.event.before == '002f7e483a4151dd3ce53bb5dc8d6fedb15e6aa1'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -28,10 +28,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Publish 1.7.0b2 from the tested commit
+      - name: Publish 1.7.0b3 from the tested commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create 1.7.0b2 ha-hikvision-bridge-card.js --target "$GITHUB_SHA" \
-            --prerelease --latest=false --title 'HA Hikvision Bridge Card 1.7.0b2' \
-            --notes-file RELEASE-1.7.0b2.md
+          gh release create 1.7.0b3 ha-hikvision-bridge-card.js --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title 'HA Hikvision Bridge Card 1.7.0b3' \
+            --notes-file RELEASE-1.7.0b3.md

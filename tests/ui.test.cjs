@@ -30,6 +30,34 @@ function setup(options = {}) {
   return { card, editor, render, attrs, events, calls, states };
 }
 
+test("unrelated HA updates leave the card intact while the player receives fresh state", () => {
+  const {card, states} = setup();
+  let views = 0;
+  const update = card._updateView.bind(card);
+  card._updateView = (...args) => { views++; update(...args); };
+  card.renderVideo = function() { this.playerState = this._hass; };
+  card.hass = {...card._hass};
+  const newer = {...card._hass, states:{...states, "sensor.other":{state:"123",attributes:{}}}};
+  card.hass = newer;
+  assert.equal(views,1);
+  assert.equal(card.playerState,newer);
+  card.hass = {...newer, states:{...newer.states, "binary_sensor.motion":{
+    state:"on",attributes:{entry_id:"A",channel:"1",alarm_key:"motion_1"}
+  }}};
+  assert.equal(views,2);
+  assert.match(card.innerHTML,/1 active/);
+});
+
+test("a restored camera cannot keep a cached live view, and recovery rebuilds it", () => {
+  const {card, states} = setup();
+  card.hass = {...card._hass};
+  assert.match(card.innerHTML,/hikvision-video-host/);
+  card.hass = {...card._hass, states:{"camera.a_camera_1":{state:"unavailable",attributes:{restored:true}}}};
+  assert.doesNotMatch(card.innerHTML,/hikvision-video-host/);
+  card.hass = {...card._hass, states};
+  assert.match(card.innerHTML,/hikvision-video-host/);
+});
+
 test("full defaults to standard and inherits the dashboard, with escaped camera labels", () => {
   const {card,render} = setup();
   const html = render();

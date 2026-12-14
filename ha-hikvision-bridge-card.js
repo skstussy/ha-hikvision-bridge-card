@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b2";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b3";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -117,6 +117,7 @@ _pushDebugEntry(entry) {
 
 
   setConfig(config) {
+    this._renderedView = null;
     this.config = {
       title: "ha-hikvision-bridge-card",
       speed: 50,
@@ -262,13 +263,13 @@ _pushDebugEntry(entry) {
 
   set hass(hass) {
     this._hass = hass;
-    if (this._videoCard) this._videoCard.hass = hass;
     this._syncDebugRuntime();
-    this.render();
+    this.render(true);
   }
 
 
   disconnectedCallback() {
+    this._renderedView = null;
     window.clearTimeout(this._audioFreshnessTimer);
     this._debugOverlayOpen = false;
     this._releaseDebug();
@@ -314,22 +315,60 @@ _pushDebugEntry(entry) {
     } catch (err) {}
   }
 
-  _preserveVideoHost() {
-    const host = this.querySelector("#hikvision-video-host");
-    if (!host) return null;
-    host.removeAttribute("id");
-    return host;
-  }
-
-  _restorePreservedVideoHost(host) {
-    if (!host) return;
-    const placeholder = this.querySelector("#hikvision-video-host");
-    if (!placeholder || placeholder === host) {
-      host.id = "hikvision-video-host";
+  // Reattaching even the same picture-entity fires disconnectedCallback and
+  // can tear down its stream. Only replace siblings of the live media path.
+  _updateView(opening, stylesheet, content) {
+    const card = this.querySelector(":scope > .hc-card");
+    const block = card?.querySelector(".hik-video-block");
+    if (!block) {
+      this.innerHTML = opening + stylesheet + content;
       return;
     }
-    placeholder.replaceWith(host);
-    host.id = "hikvision-video-host";
+    const template = document.createElement("template");
+    // The stylesheet is static and already connected.
+    template.innerHTML = opening + content;
+    const next = template.content.firstElementChild;
+    const nextBlock = next.querySelector(".hik-video-block");
+    const sync = (current, fresh, names) => {
+      for (const name of names) {
+        const value = fresh.getAttribute(name);
+        if (current.getAttribute(name) === value) continue;
+        if (value === null) current.removeAttribute(name);
+        else current.setAttribute(name, value);
+      }
+    };
+    const replaceAround = (anchor, fresh) => {
+      // Removing a focused field can force layout immediately. Insert the
+      // replacement first so the dashboard cannot clamp its scroll position
+      // to the height of a temporarily collapsed panel.
+      const old = [...anchor.parentNode.childNodes].filter(node => node !== anchor);
+      while (fresh.previousSibling) anchor.before(fresh.parentNode.firstChild);
+      while (fresh.nextSibling) anchor.after(fresh.parentNode.lastChild);
+      for (const node of old) node.remove();
+    };
+    sync(card, next, ["data-theme", "data-layout", "data-entity", "style"]);
+    sync(block.parentElement, nextBlock.parentElement, ["class"]);
+    sync(block, nextBlock, ["class", "role", "tabindex", "aria-label"]);
+    replaceAround(block, nextBlock);
+    const media = block.firstElementChild;
+    const nextMedia = nextBlock.firstElementChild;
+    if (media?.id !== nextMedia.id) {
+      block.replaceChildren(...nextBlock.childNodes);
+      return;
+    }
+    replaceAround(media, nextMedia);
+    if (media.id !== "hik-grid-view") return;
+    const tiles = [...media.querySelectorAll("[data-grid-focus]")];
+    const incoming = [...nextMedia.querySelectorAll("[data-grid-focus]")];
+    if (tiles.length !== incoming.length ||
+        tiles.some((tile, i) => tile.dataset.gridFocus !== incoming[i].dataset.gridFocus)) {
+      media.replaceWith(nextMedia);
+      return;
+    }
+    tiles.forEach((tile, i) => {
+      sync(tile, incoming[i], ["class", "title", "aria-label", "aria-pressed"]);
+      replaceAround(tile.firstElementChild, incoming[i].firstElementChild);
+    });
   }
 
 
@@ -558,8 +597,8 @@ _pushDebugEntry(entry) {
       this._setMiniOverlayVisible(false);
       return;
     }
-    this._setMiniOverlayVisible(false);
     if (block.dataset.hikMiniOverlayBound === "true") return;
+    this._setMiniOverlayVisible(false);
     block.dataset.hikMiniOverlayBound = "true";
 
     const show = () => {
@@ -6078,7 +6117,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     </section>`;
   }
 
-  render() {
+  render(fromHass = false) {
     if (this._debugOverlayDrag || this._debugOverlayResize) {
       this._debugOverlayPendingRender = true;
       return;
@@ -6100,6 +6139,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     }
     const cam = this.selectedCamera;
     if (!cam) {
+      this._renderedView = null;
       this._releaseDebug();
       this.stopMove();
       this._cancelRefocus();
@@ -6407,10 +6447,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       ? this.renderDebugDashboard(camAttrs)
       : "";
 
-    const preservedVideoHost = this._preserveVideoHost();
-
-    this.innerHTML = `
-      <ha-card class="hc-card" data-theme="${theme}" data-layout="${layout}" data-entity="${this.escapeHtml(entityName)}" style="--hik-accent:${accent};--hik-panel-tint:${panelTint}%;">
+    const opening = `<ha-card class="hc-card" data-theme="${theme}" data-layout="${layout}" data-entity="${this.escapeHtml(entityName)}" style="--hik-accent:${accent};--hik-panel-tint:${panelTint}%;">`;
+    const stylesheet = `
         <style>
           .hik-wrap { padding: 14px; }
           .hik-titlebar { display:flex; justify-content:space-between; gap:12px; align-items:flex-start; margin-bottom: 14px; }
@@ -7040,7 +7078,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           }
           .hc-card[data-layout="compact"] { --hc-gap:6px; --hc-pad:8px; }
           .hc-card[data-layout="expanded"] { --hc-gap:18px; --hc-pad:20px; }
-          .hc-shell { --primary-text-color:var(--hc-ink); --secondary-text-color:var(--hc-muted);
+          /* Replaced status rows must not become dashboard scroll anchors. */
+          .hc-shell { overflow-anchor:none; --primary-text-color:var(--hc-ink); --secondary-text-color:var(--hc-muted);
             --secondary-background-color:var(--hc-layer); --divider-color:var(--hc-line);
             display:grid; grid-template-columns:minmax(0,1fr); gap:var(--hc-gap); padding:var(--hc-pad);
             font-size:14px; line-height:1.4; overflow-wrap:anywhere; }
@@ -7276,7 +7315,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           @media (prefers-reduced-motion:reduce) {
             .hc-card *, .hc-card *::before, .hc-card *::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; }
           }
-        </style>
+        </style>`;
+    const content = `
         <div class="hik-wrap hc-shell ${isMiniMode ? "is-mini" : ""}">
           ${this._positionUnknown.has(this._selectedKey) ? `
             <div role="alert" class="hc-warning">The home reference is uncertain. Verify the camera position before setting a new home.
@@ -7436,12 +7476,24 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       </ha-card>
     `;
 
-    this._makePanelsExpandable();
-    this._restorePreservedVideoHost(preservedVideoHost);
+    // HA also publishes changes unrelated to this card. Leave focused controls,
+    // scroll anchors and in-progress gestures untouched when the view is equal.
+    const viewKey = JSON.stringify([this._selectedKey, cameras.map(c => c.camera_entity), pane, ptz]);
+    const unchanged = fromHass && this._renderedView?.key === viewKey &&
+      this._renderedView.opening === opening && this._renderedView.content === content;
+    if (!unchanged) {
+      this._updateView(opening, stylesheet, content);
+      this._renderedView = { key: viewKey, opening, content };
+      this._makePanelsExpandable();
+    }
     this.renderVideo(refs.camera, streamMode, playbackActive, playbackIndicator.paused, camAttrs.playback_requested_time);
     this._syncMediaAudio();
-    this._bindMiniOverlayInteractions();
     this._syncMiniCameraCycle({ playbackActive });
+    if (unchanged) {
+      if (this._gridMode) this._gridVideoCards.forEach(card => { card.hass = this._hass; });
+      return;
+    }
+    this._bindMiniOverlayInteractions();
 
     this._bindCameraPicker(listOffset);
     const strip = this.querySelector(".hc-cameras");
@@ -7454,25 +7506,26 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         if (delta < 0 || delta + chip.offsetWidth > strip.clientWidth) strip.scrollLeft += delta;
       }
     }
-    this.querySelector(".hc-shell")?.addEventListener("click", ev => {
+    const shell = this.querySelector(".hc-shell");
+    if (shell) shell.onclick = ev => {
       if (ev.target.closest?.("[data-video-retry]")) {
         this._videoSignature = null;
         this.render();
       }
-    });
+    };
     this.querySelector("#hc-snapshot")?.addEventListener("click", () => this._takeSnapshot());
     this.querySelector("#hc-details")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("alarm"));
     this.querySelector("#hc-more")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("more"));
     this.querySelector(".hc-advanced")?.addEventListener("toggle", e => { this._lensOpen = e.target.open; });
     this.querySelector(".hc-diagnostics")?.addEventListener("toggle", e => { this._diagnosticsOpen = e.target.open; });
-    this.querySelector(".hc-shell")?.addEventListener("keydown", ev => {
+    if (shell) shell.onkeydown = ev => {
       if (ev.key !== "Escape" || !pane || isMiniMode) return;
       this._controlsVisible = false;
       this._playbackOverlayVisible = false;
       this._toggleVideoAccessoryPanel("");
       this.querySelector(pane === "ptz" ? "#hc-controls" : pane === "playback" ? "#hik-overlay-playback-toggle" :
-        pane === "alarm" ? "#hik-overlay-alarm-toggle" : "#hc-more")?.focus();
-    });
+        pane === "alarm" ? "#hik-overlay-alarm-toggle" : "#hc-more")?.focus({preventScroll:true});
+    };
     this.querySelectorAll("[data-cam]").forEach((btn) => {
       const handler = (ev) => {
         ev.preventDefault();
@@ -7751,10 +7804,10 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         const target = this.cameras.find(item => this._cameraKey(item) === channel);
         this._selectKnownCamera(target, "grid");
       };
-      btn.addEventListener("click", focusHandler);
-      btn.addEventListener("keydown", (ev) => {
+      btn.onclick = focusHandler;
+      btn.onkeydown = (ev) => {
         if (ev.key === "Enter" || ev.key === " ") focusHandler(ev);
-      });
+      };
     });
     if (this._gridMode) {
       const scheduled = this._gridMount = Symbol("scheduled grid");
@@ -7786,6 +7839,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     });
 
     const miniToggle = this.querySelector("#hik-mini-ptz");
+    const videoBlock = this.querySelector(".hik-video-block");
+    if (videoBlock) videoBlock.onkeydown = null;
     if (miniToggle) {
       const panel = this.querySelector(ptz ? ".hik-video-ptz-overlay" : ".hc-mini-help");
       const setOpen = open => {
@@ -7800,12 +7855,12 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         ev.stopPropagation();
         setOpen(panel.hidden);
       };
-      this.querySelector(".hik-video-block").addEventListener("keydown", ev => {
+      videoBlock.onkeydown = ev => {
         if (ev.key !== "Escape" || panel.hidden) return;
         ev.stopPropagation();
         setOpen(false);
         miniToggle.focus({preventScroll:true});
-      });
+      };
     }
     this.querySelectorAll(".hik-video-ptz-overlay .ptz-btn, .hc-pad .ptz-btn").forEach((btn) => {
       const pan = Number(btn.dataset.pan);
@@ -7973,9 +8028,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       const target = Array.from(this.querySelectorAll("[id]")).find(el => el.id === focusId);
       target?.focus?.({preventScroll:true});
       if (searchCursor != null) target?.setSelectionRange?.(searchCursor, searchCursor);
-      if (!target && focusId.startsWith("hik-overlay-")) this.querySelector(".hc-dock button, #hc-debug-search")?.focus();
+      if (!target && focusId.startsWith("hik-overlay-")) this.querySelector(".hc-dock button, #hc-debug-search")?.focus({preventScroll:true});
       if (!target && focusId.endsWith("-overlay-close")) {
-        this.querySelector(focusId === "hik-alarm-overlay-close" ? "#hik-overlay-alarm-toggle" : "#hc-more")?.focus();
+        this.querySelector(focusId === "hik-alarm-overlay-close" ? "#hik-overlay-alarm-toggle" : "#hc-more")?.focus({preventScroll:true});
       }
     }
   }
