@@ -103,6 +103,44 @@ test("the full PTZ pad shares the video surface and leaves secondary settings be
   assert.match(panel,/Focus and iris/);
 });
 
+test("idle playback has a blank video area through time selection and state updates", () => {
+  const {card,render,attrs} = setup();
+  const mounts = [];
+  card.renderVideo=(id,mode,recording)=>mounts.push(recording);
+  render();
+  card._playbackOverlayVisible=true;
+  for(const stream_mode of ["snapshot","webrtc"]) {
+    attrs.stream_mode=stream_mode;
+    card._setRecentTime(15);
+    const view=render();
+    assert.match(view,/id="hc-playback-empty"/);
+    assert.doesNotMatch(view,/id="hikvision-video-host"|class="hc-feed live"|id="hc-snapshot"|id="hik-speaker-toggle-overlay"/);
+    assert.match(view,/No recording playing/);
+    card.hass={...card._hass};
+  }
+  assert.deepEqual(mounts,[false]);
+  attrs.playback_active=true;
+  attrs.playback_requested_time="2026-12-10T08:00:00Z";
+  assert.match(render(),/id="hikvision-video-host"/);
+  attrs.playback_active=false;
+  assert.match(render(),/id="hc-playback-empty"/);
+  card._playbackOverlayVisible=false;
+  assert.match(render(),/class="hc-feed live"/);
+  assert.deepEqual(mounts,[false,true,false]);
+});
+
+test("a failed recording request leaves the live player disconnected",async()=>{
+  const {card,render}=setup();
+  card._playbackOverlayVisible=true;
+  card._hass.callService=async()=>{throw Error("unavailable")};
+  const pending=card._runPlayback(()=>card.startPlayback());
+  assert.match(render(),/id="hc-playback-empty"/);
+  await pending;
+  const view=render();
+  assert.match(view,/Playback request failed/);
+  assert.doesNotMatch(view,/id="hikvision-video-host"|class="hc-feed live"/);
+});
+
 test("playback distinguishes recording selection from actual decoded video", () => {
   const {card,render}=setup();
   card._playbackOverlayVisible=true;
@@ -116,6 +154,80 @@ test("playback distinguishes recording selection from actual decoded video", () 
   assert.equal(status({},{...video,readyState:1}),"Buffering…");
   assert.equal(status({},{...video,ended:true}),"Recording ended");
   assert.equal(status({},{...video,error:{}}),"Recording unavailable");
+});
+
+test("Microphone tiles scope levels to one recorder and distinguish silence, stale and missing audio", () => {
+  const {card,states,render}=setup();
+  const sensor=(id,role,ch,state,attrs={}) => states["sensor."+id]={state,attributes:{
+    entry_id:"A",channel:String(ch),bridge_role:"audio_"+role,...attrs}};
+  sensor("one","native_stream_status",1,"running",{sentinel_enabled:true,sentinel_total:4,
+    sentinel_listening:["1","2","3"],sentinel_missing:["4"],native_stream_last_audio:new Date().toISOString()});
+  sensor("two","native_stream_status",2,"running",{native_stream_last_audio:new Date(Date.now()-60000).toISOString()});
+  sensor("three","native_stream_status",3,"running",{native_stream_last_audio:new Date().toISOString()});
+  sensor("level","level",1,"0");
+  sensor("peak","peak",1,"32");
+  sensor("other","level",1,"97",{entry_id:"B"});
+  sensor("stale","level",2,"73");
+  sensor("missing","level",3,"unavailable");
+  card._videoAccessoryPanel="audio_console";
+  const html=render();
+  assert.match(html,/id="hc-audio"/);
+  assert.equal(html.match(/class="hc-mic"/g).length,4);
+  assert.match(html,/--level:0%/);
+  assert.match(html,/left:32%/);
+  assert.match(html,/No recent audio/);
+  assert.match(html,/Level unavailable/);
+  assert.doesNotMatch(html,/--level:(97|73)%/);
+  assert.match(html,/Front &lt;door&gt;/);
+});
+
+test("Live captions use recent matching events only and never appear in playback", () => {
+  const {card,states,render}=setup();
+  const last={channel:"1",label:"bird_song",confidence:.862,timestamp:Date.now()/1000};
+  states["sensor.stream"]={state:"running",attributes:{entry_id:"A",channel:"1",
+    bridge_role:"audio_native_stream_status",sentinel_enabled:true,sentinel_last:last}};
+  assert.match(render(),/class="hc-sound"[^]*Bird song<\/strong><span>86%/);
+  card._playbackOverlayVisible=true;
+  assert.doesNotMatch(render(),/class="hc-sound"/);
+  card._playbackOverlayVisible=false;
+  card.config.card_mode="mini";
+  assert.match(render(),/class="hc-sound"/);
+  last.timestamp-=30;
+  for(const sound of card._sounds.values())sound.at-=30000;
+  assert.doesNotMatch(render(),/class="hc-sound"/);
+  Object.assign(last,{timestamp:Date.now()/1000,channel:"2"});
+  assert.doesNotMatch(render(),/class="hc-sound"/);
+  last.channel="1";
+  card.config.show_audio_sentinel=false;
+  assert.doesNotMatch(render(),/class="hc-sound"/);
+});
+
+test("Simultaneous sound events keep separate grid captions and clean up late subscriptions",async () => {
+  const {card,states}=setup();
+  states["camera.a_camera_2"]={state:"idle",attributes:{entry_id:"A",channel:"2",friendly_name:"Garden"}};
+  let send,resolve,stops=0,subscriptions=0;
+  const connection={subscribeEvents(callback,type) {
+    assert.equal(type,"ha_hikvision_bridge_audio_detected");
+    subscriptions++;
+    send=(channel,label,entry_id="A")=>callback({time_fired:new Date().toISOString(),
+      data:{entry_id,channel,label,confidence:.77,sentinel:true}});
+    return new Promise(done=>resolve=done);
+  }};
+  card._listenForSounds(connection);
+  card._listenForSounds(connection);
+  send("1","unrelated","B");
+  assert.doesNotMatch(card._renderGridView(),/unrelated/);
+  send("1","birdsong");
+  send("2","<untrusted>");
+  const html=card._renderGridView();
+  assert.equal(html.match(/class="hc-sound"/g).length,2);
+  assert.match(html,/Birdsong/);
+  assert.match(html,/&lt;untrusted&gt;/);
+  card._listenForSounds(null);
+  resolve(()=>stops++);
+  await Promise.resolve();
+  assert.equal(stops,1);
+  assert.equal(subscriptions,1);
 });
 
 test("Audio Sentinel targets only the selected recorder and discloses partial coverage", async () => {

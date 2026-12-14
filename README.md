@@ -61,12 +61,15 @@ These legends help fuel development.
 
 This Lovelace card provides live viewing, PTZ controls, playback and recorder information for [HA Hikvision Bridge](https://github.com/skstussy/ha-hikvision-bridge). Install the card and integration separately.
 
-## 1.7.0b5 prerelease
+## 1.7.0b6 prerelease
 
-Full and mini views share the in-video PTZ pad. Speed and extra controls stay below
-the full player. Playback reports the state of the video as the recorder responds.
-Use **More → Audio → Enable for all cameras** with bridge 1.2.0b3 to start local
-sound recognition. See the [upgrade notes](RELEASE-1.7.0b5.md).
+Use the four-square button between the camera arrows to open the grid. Select
+a tile and press the same button again to return to that camera. Mini cards
+wrap the camera buttons into rows. Full and mini views share the in-video PTZ pad.
+Speed and extra controls stay below the full player.
+
+Open **Sentinel** on the full card to view microphone levels and the latest
+detection. See the [upgrade notes](RELEASE-1.7.0b6.md).
 
 Routine Home Assistant updates now leave the camera player connected. Status changes can
 update the controls while you scroll through Audio, Alarms and other panels.
@@ -114,6 +117,7 @@ It is built for users who want more than a basic camera tile:
 - Speaker audio depends on the camera stream. This backend does not provide talkback. The card never requests microphone access.
 
 ### 📼 Playback UI
+- Opening Playback while idle disconnects the live view and shows a blank player. Choose **Return to live** to reconnect.
 - Select a time in your browser's time zone and choose **Play**. The card sends the selected instant in UTC. The recording badge shows the last start time confirmed by Home Assistant. Editing the time field alone leaves the recording unchanged.
 - The jump buttons display the effective interval. Relative jumps from legacy recordings with no time zone preserve the recorder's local time.
 - The timeline appears only while playing a recording with valid start and end times from the recorder. Choose a time on the slider to seek within that clip.
@@ -191,7 +195,9 @@ With Bridge 1.2.0b2, **Messages received** counts parsed notifications. **Events
 
 ### Verify Audio Sentinel
 
-Open **More → Audio** on a live camera. Leave the speaker muted and select **Start monitoring** only when you want the bridge to process camera audio. Confirm that **Receiving audio** appears, the sample count increases and the last audio time advances. If the input stays idle or waiting, check the selected profile for an audio track and review the Home Assistant logs. Stop monitoring before changing profiles.
+With bridge 1.2.0b3, open **Sentinel → Enable for all cameras** to monitor the selected recorder. Each microphone shows its input level, peak marker and status. Select a microphone to view its camera. Confirmed sounds appear briefly on the matching live feed, including in mini and grid views. The speaker can stay muted. Monitoring is opt-in and continues when you close the dashboard.
+
+For individual monitoring, open **More → Audio** on a live camera with recorder-wide monitoring off. Select **Start monitoring** only when you want the bridge to process camera audio. Confirm that **Receiving audio** appears, the sample count increases and the last audio time advances. If the input stays idle or waiting, check the selected profile for an audio track and review the Home Assistant logs. Stop monitoring before changing profiles.
 
 Classification is a separate switch. Enable it to request analysis. **Waiting for analysis** means the selected runtime has yet to report a result. **Heuristic fallback** means the optional YAMNet model could not run and the built-in classifier was used. Previous results and sample totals may remain after stopping. The card treats a last audio timestamp more than 15 seconds away from the browser clock as stale. Keep both clocks synchronized.
 

@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b5";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b6";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -268,7 +268,15 @@ _pushDebugEntry(entry) {
   }
 
 
+  connectedCallback() {
+    if (this._hass && this.config) this.render(true);
+  }
+
   disconnectedCallback() {
+    this._listenForSounds(null);
+    window.clearTimeout(this._soundTimer);
+    window.clearTimeout(this._meterTimer);
+    this._sounds?.clear();
     this._renderedView = null;
     window.clearTimeout(this._playbackWatch);
     window.clearTimeout(this._audioFreshnessTimer);
@@ -338,11 +346,15 @@ _pushDebugEntry(entry) {
         else current.setAttribute(name, value);
       }
     };
-    const replaceAround = (anchor, fresh) => {
+    const replaceAround = (anchor, fresh, keep, incoming) => {
       // Removing a focused field can force layout immediately. Insert the
       // replacement first so the dashboard cannot clamp its scroll position
       // to the height of a temporarily collapsed panel.
-      const old = [...anchor.parentNode.childNodes].filter(node => node !== anchor);
+      const old = [...anchor.parentNode.childNodes].filter(node => node !== anchor && node !== keep);
+      if (keep && incoming) {
+        while (incoming.previousSibling) keep.before(incoming.parentNode.firstChild);
+        incoming.remove();
+      }
       while (fresh.previousSibling) anchor.before(fresh.parentNode.firstChild);
       while (fresh.nextSibling) anchor.after(fresh.parentNode.lastChild);
       for (const node of old) node.remove();
@@ -350,7 +362,15 @@ _pushDebugEntry(entry) {
     sync(card, next, ["data-theme", "data-layout", "data-entity", "style"]);
     sync(block.parentElement, nextBlock.parentElement, ["class"]);
     sync(block, nextBlock, ["class", "role", "tabindex", "aria-label"]);
-    replaceAround(block, nextBlock);
+    // A state update during pointerdown must not detach the switch before click.
+    const header = card.querySelector(".hc-header");
+    const nextHeader = next.querySelector(".hc-header");
+    if (header?.querySelector(".hc-view-switch") && nextHeader?.querySelector(".hc-view-switch")) {
+      header.querySelector(".hc-heading").replaceWith(nextHeader.querySelector(".hc-heading"));
+      sync(header.querySelector("#hik-overlay-grid-toggle"), nextHeader.querySelector("#hik-overlay-grid-toggle"),
+        ["aria-pressed","title","aria-label"]);
+      replaceAround(block, nextBlock, header, nextHeader);
+    } else replaceAround(block, nextBlock);
     const media = block.firstElementChild;
     const nextMedia = nextBlock.firstElementChild;
     if (media?.id !== nextMedia.id) {
@@ -5252,6 +5272,138 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
     if (this._clipSummary === request && this._selectedKey === key) this.render();
   }
 
+  // The recorder publishes only its latest detection in state. Listen for events
+  // too, so two cameras hearing sounds together can both show a caption.
+  _listenForSounds(connection) {
+    if (this._soundSubscription?.connection === connection) return;
+    this._soundSubscription?.stop?.();
+    this._soundSubscription = null;
+    if (!connection?.subscribeEvents) return;
+    const sub = this._soundSubscription = {connection};
+    const receive = ({data, time_fired}) => {
+      if (sub !== this._soundSubscription || !data?.sentinel) return;
+      const camera = this.cameras.find(c => c.entry_id === data.entry_id && String(c.channel) === String(data.channel));
+      if (camera && this._rememberSound(camera, data, Date.parse(time_fired))) this._queueRender();
+    };
+    connection.subscribeEvents(receive, "ha_hikvision_bridge_audio_detected").then(stop => {
+      if (this._soundSubscription === sub) sub.stop = stop;
+      else stop();
+    }).catch(() => { /* State updates still supply the most recent detection. */ });
+  }
+
+  _rememberSound(cam, event, at) {
+    const now = Date.now();
+    if (!event?.label || !Number.isFinite(at) || at > now + 1000 || now - at >= 8000) return false;
+    const key = this._cameraKey(cam);
+    this._sounds ??= new Map();
+    if (this._sounds.get(key)?.at >= at) return false;
+    const label = String(event.label).replaceAll("_", " ").trim();
+    const score = Number(event.confidence);
+    this._sounds.set(key, {at, label:label.charAt(0).toUpperCase()+label.slice(1),
+      confidence:Number.isFinite(score) && score >= 0 && score <= 1 ? Math.round(score * 100) + "%" : ""});
+    return true;
+  }
+
+  _syncSounds(cameras, cam, refs) {
+    const enabled = this.config.show_audio_sentinel !== false;
+    this._listenForSounds(enabled && cam && this.isConnected ? this._hass.connection : null);
+    window.clearTimeout(this._soundTimer);
+    if (!enabled || !cam) {
+      this._sounds?.clear();
+      return;
+    }
+    const seen = new Set();
+    for (const source of this._gridMode ? cameras : [cam]) {
+      if (seen.has(source.entry_id)) continue;
+      const id = source.entry_id === cam.entry_id ? refs.audioStreamStatus :
+        this.findEntityForChannel(source.channel, "audio_stream_status", source);
+      const status = this.getEntity(id)?.attributes;
+      if (!status || typeof status.sentinel_enabled !== "boolean") continue;
+      seen.add(source.entry_id);
+      const last = status.sentinel_last;
+      for (const target of cameras) {
+        if (target.entry_id !== source.entry_id) continue;
+        if (!status.sentinel_enabled) this._sounds?.delete(this._cameraKey(target));
+        else if (last && String(last.channel) === String(target.channel))
+          this._rememberSound(target, last, Number(last.timestamp)*1000);
+      }
+    }
+    if (!this._sounds?.size) return;
+    const now = Date.now();
+    let next = Infinity;
+    for (const [key,sound] of this._sounds) {
+      const remaining = sound.at + 8000 - now;
+      if (remaining <= 0) this._sounds.delete(key);
+      else next = Math.min(next,remaining);
+    }
+    if (this.isConnected && Number.isFinite(next)) this._soundTimer = window.setTimeout(() => {
+      if (this.isConnected) this._queueRender();
+    }, next + 1);
+  }
+
+  _soundCaption(cam) {
+    const sound = this._sounds?.get(this._cameraKey(cam));
+    return sound ? `<div class="hc-sound" role="status"><ha-icon icon="mdi:waveform"></ha-icon>
+      <strong>${this.escapeHtml(sound.label)}</strong><span>${sound.confidence}</span></div>` : "";
+  }
+
+  _microphones(status, channels, missing) {
+    const selected = this.selectedCamera;
+    if (!selected?.entry_id) return "";
+    const listening = new Set(channels.map(String));
+    const inputs = new Map([...listening,...missing.map(String)].map(ch => [ch,{}]));
+    this.cameras.forEach((camera,index) => {
+      if (camera.entry_id !== selected.entry_id) return;
+      const ch = String(camera.channel);
+      inputs.set(ch, {camera,index});
+    });
+    // Index just this recorder's audio sensors once. Camera IDs and channel
+    // numbers can repeat across recorders, and video can be unavailable.
+    for (const [id,entity] of Object.entries(this._hass.states)) {
+      const {bridge_role:role,channel} = entity.attributes || {};
+      if (!id.startsWith("sensor.") || channel == null ||
+          !["audio_level","audio_peak","audio_native_stream_status"].includes(role) ||
+          this._entryForEntity(id) !== selected.entry_id) continue;
+      const ch = String(channel);
+      const row = inputs.get(ch) || {};
+      row[role] = role in row ? null : id;
+      inputs.set(ch,row);
+    }
+    const percent = id => {
+      const value = this.getEntity(id)?.state;
+      return value != null && String(value).trim() && Number.isFinite(Number(value))
+        ? Math.max(0,Math.min(100,Math.round(Number(value)))) : null;
+    };
+    let expiry = Infinity;
+    const rows = [...inputs].sort(([a],[b]) => a.localeCompare(b,undefined,{numeric:true})).map(([ch,row]) => {
+      const {camera,index} = row;
+      const source = this.getEntity(row.audio_native_stream_status);
+      const last = Date.parse(source?.attributes?.native_stream_last_audio);
+      const started = Date.parse(source?.attributes?.native_stream_started_at);
+      const stale = Number.isFinite(last) && (last < started || Math.abs(Date.now()-last) >= 15000);
+      const ready = listening.has(ch) && source?.state === "running" && !stale && source.attributes?.enabled !== false;
+      if (ready && Number.isFinite(last)) expiry = Math.min(expiry,last+15000);
+      const level = ready ? percent(row.audio_level) : null;
+      const peak = ready ? percent(row.audio_peak) : null;
+      const state = !status.sentinel_enabled ? "Off" : source?.state === "error" ? "Stream error" :
+        !source || source.state === "unavailable" ? "Unavailable" : stale ? "No recent audio" :
+        !ready ? "Waiting" : level == null ? "Level unavailable" : "Listening";
+      const name = this.escapeHtml(camera?.name || `Camera ${ch}`);
+      const current = ch === String(selected.channel);
+      return `<button type="button" class="hc-mic" ${camera ? `data-cam="${index}" id="hc-mic-${index}" aria-pressed="${current}"` : "disabled"}
+          title="${camera ? "View" : "Video unavailable ·"} ${name}">
+        <span class="hc-mic-title"><b>${this.escapeHtml(ch.padStart(2,"0"))}</b> ${name}</span>
+        <span class="hc-meter" aria-hidden="true" style="--level:${level ?? 0}%">${peak == null ? "" : `<i style="left:${peak}%"></i>`}</span>
+        <span class="hc-mic-readout"><span class="${!status.sentinel_enabled ? "hc-secondary" : ready ? "hc-good" : "hc-warn"}">${state}</span>
+          <strong>${level == null ? "—" : level+"%"}</strong></span>
+      </button>`;
+    });
+    if (this.isConnected && Number.isFinite(expiry)) this._meterTimer = window.setTimeout(() => {
+      if (this.isConnected && this._videoAccessoryPanel === "audio_console") this._queueRender();
+    }, Math.max(1,expiry-Date.now()+1));
+    return `<div class="hc-mics" role="group" aria-label="Microphone levels">${rows.join("")}</div>`;
+  }
+
   _renderRecorderAudio(status) {
     if (typeof status?.sentinel_enabled !== "boolean") return "";
     const active = status.sentinel_enabled;
@@ -5263,18 +5415,28 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
     const title = !active ? "Off" : status.sentinel_status === "loading" ? "Loading sound model…" :
       status.sentinel_status === "model_error" ? "Model unavailable · retrying" :
       problem ? "Retrying analysis" : `${channels.length} of ${total} listening`;
-    const event = last.label ? `CH ${last.channel} · ${String(last.label).replaceAll("_"," ")} · ${Math.round(last.confidence*100)}% · ${this.formatDateTimeLocal(Number(last.timestamp)*1000).replace("T"," ")}` : "";
+    const score = Number(last.confidence);
+    const confidence = Number.isFinite(score) && score >= 0 && score <= 1 ? ` · ${Math.round(score*100)}%` : "";
+    const event = last.label ? `CH ${last.channel} · ${String(last.label).replaceAll("_"," ")}${confidence}` : "";
+    const time = Number(last.timestamp) > 0 ? this.formatDateTimeLocal(Number(last.timestamp)*1000).replace("T"," ") : "";
     return `<section class="hc-sentinel hc-sheet" aria-label="Recorder Audio Sentinel">
-      <div class="hc-row"><strong>Audio Sentinel · All cameras</strong>
-        <span role="status" class="${problem || missing.length ? "hc-warn" : active ? "hc-good" : "hc-secondary"}">${title}</span></div>
-      <div class="hc-secondary">${active ? "Local sound recognition · Home Assistant events enabled" :
-        "Listen to all cameras on this recorder, even with the dashboard closed. Downloads a 15 MB model once. Audio stays local."}</div>
-      ${active && missing.length ? `<div class="hc-warn">Waiting for ${missing.length === 1 ? "channel" : "channels"} ${this.escapeHtml(missing.join(", "))}</div>` : ""}
+      <div class="hc-row">
+        <div class="hc-pair hc-sentinel-title"><ha-icon icon="mdi:waveform"></ha-icon><strong>Audio Sentinel</strong>
+          <span role="status" class="hc-state ${problem || (active && missing.length) ? "hc-warn" : active ? "hc-good" : "hc-secondary"}">${title}</span></div>
+        <button type="button" class="hc-action ${active ? "" : "hc-primary"}" id="hc-sentinel-all" data-enabled="${active}">
+          <ha-icon icon="mdi:${active ? "stop-circle-outline" : "waveform"}"></ha-icon>
+          <span>${active ? "Stop Audio Sentinel" : "Enable for all cameras"}</span></button>
+      </div>
+      <div class="hc-row hc-secondary">
+        <span>${active ? "Select a microphone to view its camera. The marker shows peak level." :
+          "Listen to all cameras on this recorder, even with the dashboard closed. Downloads a 15 MB model once. Audio stays local."}</span>
+        ${active && missing.length ? `<span class="hc-warn">Waiting for ${missing.length === 1 ? "channel" : "channels"} ${this.escapeHtml(missing.join(", "))}</span>` : ""}
+      </div>
+      ${this._microphones(status, channels, missing)}
       ${active && status.sentinel_dropped > 0 ? `<div class="hc-warn">Skipped audio windows · ${Number(status.sentinel_dropped)}</div>` : ""}
-      ${event ? `<div>Last detection · ${this.escapeHtml(event)}</div>` : ""}
-      <button type="button" class="hc-action ${active ? "" : "hc-primary"}" id="hc-sentinel-all" data-enabled="${active}">
-        <ha-icon icon="mdi:${active ? "stop-circle-outline" : "waveform"}"></ha-icon>
-        <span>${active ? "Stop Audio Sentinel" : "Enable for all cameras"}</span></button>
+      ${active || event ? `<div class="hc-row hc-heard"><span class="hc-pair"><ha-icon icon="mdi:waveform"></ha-icon>
+        <span class="hc-secondary">Last detection</span><strong>${this.escapeHtml(event || "No sounds detected yet")}</strong></span>
+        <span class="hc-secondary">${this.escapeHtml(time)}</span></div>` : ""}
     </section>`;
   }
 
@@ -5407,7 +5569,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
             <span class="hik-storage-terminal-dot is-red"></span>
             <span class="hik-storage-terminal-dot is-amber"></span>
             <span class="hik-storage-terminal-dot is-green"></span>
-            <span class="hik-storage-terminal-heading">Audio</span>
+            <span class="hik-storage-terminal-heading">${showMonitor && recorderAudio?.sentinel_enabled != null ? "Microphones" : "Audio"}</span>
           </div>
           <div class="hik-storage-terminal-actions">
             ${showSpeaker ? `<span class="hik-storage-terminal-badge ${speakerActive ? "is-clear" : ""}">${this.escapeHtml(speakerLabel)}</span>` : ""}
@@ -5419,6 +5581,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         </div>
         <div class="hik-storage-terminal-body hik-audio-terminal-body">
           ${showMonitor ? this._renderRecorderAudio(recorderAudio) : ""}
+          ${showMonitor && recorderAudio?.sentinel_enabled != null ? `<h3 class="hc-audio-selected">Selected camera · ${this.escapeHtml(this.selectedCamera?.name || "Camera")}</h3>` : ""}
           <div class="hik-storage-terminal-grid hik-audio-terminal-grid">
             ${showSpeaker ? `<div class="hik-storage-terminal-card hik-audio-terminal-card is-live">
               <div class="hik-storage-terminal-kicker">speaker output</div>
@@ -5860,34 +6023,30 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     // An expired or unavailable motion target may differ from the stored override.
     this._gridAudioKey = focusCam ? this._cameraKey(focusCam) : null;
     this._updateGridAudioFocus();
-    const secondary = cameras.filter(cam => cam !== focusCam);
+    const cols = cameras.length <= 4 ? 2 : [5,6,9].includes(cameras.length) ? 3 : 4;
     const renderTile = (gridCam, focused = false) => {
       const motionEntity = this.getEntity(this.findEntityForChannel(gridCam.channel, "motion", gridCam));
       const onlineEntity = this.getEntity(this.findEntityForChannel(gridCam.channel, "online", gridCam));
       const motionActive = motionEntity?.state === "on";
-      const online = onlineEntity ? onlineEntity.state === "on" : true;
+      const attrs = this.getEntity(gridCam.camera_entity)?.attributes;
+      const online = onlineEntity ? onlineEntity.state === "on" : attrs?.online !== false;
       const name = this.escapeHtml(gridCam.name || `Camera ${gridCam.channel}`);
       const channel = this.escapeHtml(String(gridCam.channel).padStart(2, "0"));
       const label = `CH ${channel} · ${name}${motionActive ? ", Motion" : ""}${online ? "" : ", Offline"}`;
       return `
-        <div class="hik-grid-tile ${focused ? "focused promoted" : "secondary"} ${motionActive ? "motion" : ""}" data-grid-focus="${this.escapeHtml(this._cameraKey(gridCam))}" title="${label}" aria-label="${label}" aria-pressed="${focused}" role="button" tabindex="0">
+        <div class="hik-grid-tile ${focused ? "focused" : "secondary"} ${motionActive ? "motion" : ""}" data-grid-focus="${this.escapeHtml(this._cameraKey(gridCam))}" title="${label}" aria-label="${label}" aria-pressed="${focused}" role="button" tabindex="0">
           <div class="hik-grid-media-host" id="hik-grid-host-${this.escapeHtml(this._cameraKey(gridCam))}"></div>
-          ${focused ? `<div class="hik-grid-tile-overlay">
-            <span class="hik-video-badge live-state"><ha-icon icon="mdi:cctv"></ha-icon>CH ${channel} · ${name}</span>
-            ${this._gridManualFocusUntil > Date.now() ? '<span class="hik-video-badge paused"><ha-icon icon="mdi:lock"></ha-icon>Locked</span>' : ""}
-            ${motionActive ? `<span class="hik-video-badge recording"><ha-icon icon="mdi:motion-sensor"></ha-icon>Motion</span>` : ""}
-            ${!online ? `<span class="hik-video-badge paused"><ha-icon icon="mdi:lan-disconnect"></ha-icon>Offline</span>` : ""}
-          </div>` : `<div class="hc-tile-label"><strong>${channel}</strong><span>${name}</span>
+          ${online && !attrs?.playback_active ? this._soundCaption(gridCam) : ""}
+          <div class="hc-tile-label"><strong>${channel}</strong><span>${name}</span>
+            ${focused && this._gridManualFocusUntil > Date.now() ? '<ha-icon icon="mdi:lock" title="Locked"></ha-icon>' : ""}
             ${motionActive ? '<ha-icon icon="mdi:motion-sensor"></ha-icon>' : ""}
-            ${!online ? '<ha-icon icon="mdi:lan-disconnect"></ha-icon>' : ""}</div>`}
+            ${!online ? '<ha-icon icon="mdi:lan-disconnect"></ha-icon>' : ""}</div>
         </div>`;
     };
     return `
-      <div class="hik-grid-view promoted" id="hik-grid-view">
-        ${focusCam ? `<div class="hik-grid-primary">${renderTile(focusCam, true)}</div>` : ""}
-        <div class="hik-grid-secondary-row">
-          ${secondary.map((gridCam) => renderTile(gridCam, false)).join("")}
-        </div>
+      <div class="hik-grid-view" id="hik-grid-view" style="--grid-cols:${cols}">
+        <div class="hc-grid-title">Grid view · ${cameras.length} cameras</div>
+        ${cameras.map(gridCam => renderTile(gridCam,gridCam === focusCam)).join("")}
       </div>`;
   }
 
@@ -5898,7 +6057,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     }
     const mount = this._gridMount = Symbol("grid");
     const active = () => this._gridMode && this._gridMount === mount;
-    return window.loadCardHelpers().then(async (helpers) => {
+    return Promise.resolve().then(() => window.loadCardHelpers()).then(async (helpers) => {
       if (!active()) return;
       const cameras = this.cameras || [];
       const keep = new Set();
@@ -5960,7 +6119,11 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         }
       };
       sync(20);
-    }).catch(() => {});
+    }).catch(() => {
+      if (!active()) return;
+      const title = this.querySelector(".hc-grid-title");
+      if (title) title.textContent = "Unable to load camera players. Reopen grid view to retry.";
+    });
   }
 
 
@@ -6095,7 +6258,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const start = this._playbackTickerText().replace("T"," ");
     const refresh = () => {
       if (!this.isConnected || this._selectedKey !== key || this._gridMode) return;
-      const host = this.querySelector("#hikvision-video-host");
+      const host = this.querySelector("#hikvision-video-host, #hc-playback-empty");
       if (!host) return;
       if (state.seekToken?.settled && Date.now() - state.seekToken.sent > 15000) {
         state.seekToken = null;
@@ -6131,7 +6294,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     return `<section class="hc-sheet hc-play" aria-label="Playback controls">
       <div class="hc-row"><strong>Playback</strong>
         <span role="status" class="hc-play-status" data-playback-status>${this._recordingStatus(state,active)}</span></div>
-      ${!active && !busy && !state.seekToken ? `<div class="hc-secondary">Choose a start time or a recent shortcut, then press Play. The camera stays in live mode until the recorder confirms a recording.</div>` : ""}
+      ${!active && !busy && !state.seekToken ? `<div class="hc-secondary">Choose a start time or a recent shortcut, then press Play.</div>` : ""}
       ${state.pendingTime && (busy || state.seekToken || active) ? `<div class="hc-secondary">${busy || state.seekToken ? "Requested" : "Selected"} · ${this.escapeHtml(state.pendingTime.replace("T"," "))}</div>` : ""}
       ${error ? `<div role="alert" class="hc-warning">${this.escapeHtml(String(error))}</div>` : ""}
       ${timeline ? `<div class="hc-range">
@@ -6152,7 +6315,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         ${active ? state.paused ? action("hik-playback-resume-overlay","play","Resume",{disabled:busy}) : action("hik-playback-pause-overlay","pause","Pause",{disabled:busy}) : ""}
         ${action("hik-playback-forward-overlay","fast-forward","+"+jump,{disabled:busy})}
         ${action("hik-playback-start-overlay","play-circle-outline",active ? "Go to time" : "Play",{disabled:busy,style:active ? "" : "hc-primary"})}
-        ${action("hik-playback-stop-overlay","cctv","Return to live",{style:active ? "hc-primary" : "",disabled:!active && !busy && !state.seekToken})}
+        ${action("hik-playback-stop-overlay","cctv","Return to live",{style:active ? "hc-primary" : ""})}
       </div>
     </section>`;
   }
@@ -6218,6 +6381,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     }
     this._captureDebugViewState?.();
     if (!this._hass) return;
+    window.clearTimeout(this._meterTimer);
     window.clearTimeout(this._audioFreshnessTimer);
     const focused = this.getRootNode?.()?.activeElement;
     const focusId = this.contains?.(focused) ? focused?.id : "";
@@ -6232,6 +6396,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       this._cleanupGridVideoCards();
     }
     const cam = this.selectedCamera;
+    const refs = cam ? this.refsForChannel(cam) : {};
+    this._syncSounds(cameras, cam, refs);
     if (!cam) {
       this._renderedView = null;
       window.clearTimeout(this._playbackWatch);
@@ -6269,7 +6435,6 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       return;
     }
 
-    const refs = this.refsForChannel(cam);
     const infoEntity = refs.info ? this.getEntity(refs.info) : null;
     const streamEntity = refs.stream ? this.getEntity(refs.stream) : null;
     const cameraEntity = refs.camera ? this.getEntity(refs.camera) : null;
@@ -6373,8 +6538,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const alarms = this._buildAlarmDashboardData(globalRefs, dvr, refs, storageSummary);
     const allowControls = this.config.show_controls !== false && ptz;
     const pane = this._debugOverlayOpen ? "debug" : this._videoAccessoryPanel ||
-      (playbackPanelSupported && (this._playbackOverlayVisible || playbackActive) ? "playback" :
+      (!this._gridMode && playbackPanelSupported && (this._playbackOverlayVisible || playbackActive) ? "playback" :
        allowControls && this._controlsVisible && !this._gridMode && !playbackActive ? "ptz" : "");
+    const emptyPlayback = pane === "playback" && !playbackActive;
     const action = (...args) => this._uiButton(...args);
     const cameraName = cam.name || cameraInfoName || `Camera ${cameraInfoChannel}`;
     const customTitle = this.config.title && this.config.title !== "ha-hikvision-bridge-card" ? this.config.title : "";
@@ -6558,16 +6724,15 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hik-chip:hover { transform: translateY(-1px); }
           .hik-chip.active { outline: 2px solid var(--hik-accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--hik-accent) 35%, transparent); }
           .hik-chip ha-icon { --mdc-icon-size: 16px; color: var(--hik-accent); }
-          .hik-mini-camera-pill-row { display:flex; gap:6px; align-items:center; overflow-x:auto; padding:10px 2px 2px; margin-top:8px; scrollbar-width:none; }
-          .hik-mini-camera-pill-row::-webkit-scrollbar { display:none; }
-          .hik-mini-camera-pill { flex:0 0 auto; min-width:0; max-width:140px; height:28px; border:none; border-radius:14px; padding:0 10px; cursor:pointer; background:rgba(10,14,20,0.12); color:var(--primary-text-color); display:inline-flex; align-items:center; gap:8px; font:inherit; font-size:12px; font-weight:600; transition:transform 0.15s ease, background 0.15s ease, box-shadow 0.15s ease; box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--divider-color) 74%, transparent); }
+          .hik-mini-camera-pill-row { display:grid; gap:6px; grid-template-columns:repeat(auto-fit,minmax(min(100%,138px),1fr)); }
+          .hik-mini-camera-pill { min-width:0; min-height:40px; border:none; border-radius:12px; padding:6px 10px; cursor:pointer; background:var(--hc-layer); color:var(--primary-text-color); display:flex; align-items:center; gap:7px; text-align:start; font:inherit; font-size:12px; font-weight:600; transition:transform 0.15s ease, background 0.15s ease, box-shadow 0.15s ease; box-shadow:inset 0 0 0 1px var(--hc-line); }
           .hik-mini-camera-pill:hover { transform:translateY(-1px); background:rgba(10,14,20,0.18); }
           .hik-mini-camera-pill.active { background:color-mix(in srgb, var(--hik-accent) 18%, var(--card-background-color)); box-shadow:0 0 0 1px color-mix(in srgb, var(--hik-accent) 34%, transparent), 0 8px 18px rgba(0,0,0,0.12); }
           .hik-mini-camera-pill.is-motion:not(.active) { background:color-mix(in srgb, var(--warning-color, #ed6c02) 16%, var(--card-background-color)); }
           .hik-mini-camera-pill-dot { width:8px; height:8px; border-radius:999px; flex:0 0 auto; background:color-mix(in srgb, var(--disabled-text-color, #9aa0a6) 70%, transparent); box-shadow:0 0 0 1px rgba(255,255,255,0.08); }
           .hik-mini-camera-pill-dot.is-online { background:color-mix(in srgb, var(--success-color, #2e7d32) 72%, white 8%); }
           .hik-mini-camera-pill-dot.is-motion { background:color-mix(in srgb, var(--warning-color, #ed6c02) 76%, white 8%); box-shadow:0 0 0 4px color-mix(in srgb, var(--warning-color, #ed6c02) 18%, transparent); }
-          .hik-mini-camera-pill-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+          .hik-mini-camera-pill-label { min-width:0; white-space:normal; overflow-wrap:anywhere; line-height:1.35; }
           .hik-grid { display:grid; grid-template-columns: minmax(320px, 1fr); gap:14px; }
           .hik-panel { border:1px solid color-mix(in srgb, var(--hik-accent) 12%, var(--divider-color)); border-radius:18px; padding:14px; background: color-mix(in srgb, var(--card-background-color) calc(100% - var(--hik-panel-tint)), var(--hik-accent) var(--hik-panel-tint)); }
           .hik-expandable-panel { padding:0; overflow:hidden; }
@@ -6859,31 +7024,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hik-video-refocus-btn:disabled { opacity:0.42; cursor:not-allowed; box-shadow:none; }
           .hik-video-refocus-btn ha-icon { --mdc-icon-size:clamp(14px, 3.6cqw, 16px); color:var(--hik-accent); }
           .hik-video-media-overlay { position:absolute; inset:14px 14px 14px 14px; z-index:4; pointer-events:none; }
-          .hik-grid-view { position:absolute; inset:0; display:grid; grid-template-rows:minmax(0, 1fr) minmax(116px, 24%); gap:10px; padding:10px; background:rgba(0,0,0,0.18); }
-          .hik-grid-view.promoted { grid-template-rows:minmax(0, 1fr) minmax(116px, 24%); }
-          .hik-grid-primary { min-height:0; position:relative; }
-          .hik-grid-primary .hik-grid-tile { height:100%; min-height:0; }
-          .hik-grid-secondary-row { display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px; min-height:0; }
-          .hik-grid-tile { position:relative; padding:0; margin:0; overflow:hidden; border-radius:18px; background:rgba(10,14,20,0.34); border:1px solid rgba(255,255,255,0.08); cursor:pointer; box-shadow:0 12px 26px rgba(0,0,0,0.24); min-height:120px; transition:transform 140ms ease, box-shadow 150ms ease, border-color 150ms ease; outline:none; }
-          .hik-grid-tile:hover, .hik-grid-tile:focus-visible { transform:translateY(-1px); }
-          .hik-grid-tile.promoted { transform:scale(1.002); }
-          .hik-grid-tile.motion { animation:hikGridMotionPulse 1.5s ease-out infinite; }
-          @keyframes hikGridMotionPulse {
-            0% { box-shadow:0 0 0 0 rgba(255,80,80,0.38), 0 12px 26px rgba(0,0,0,0.24); }
-            70% { box-shadow:0 0 0 12px rgba(255,80,80,0), 0 12px 26px rgba(0,0,0,0.24); }
-            100% { box-shadow:0 0 0 0 rgba(255,80,80,0), 0 12px 26px rgba(0,0,0,0.24); }
-          }
-          .hik-grid-tile.promoted { min-height:0; height:100%; box-shadow:0 0 0 2px color-mix(in srgb, var(--hik-accent) 70%, white 10%), 0 16px 28px rgba(0,0,0,0.26); }
-          .hik-grid-tile.secondary { min-height:120px; }
-          .hik-grid-tile.focused { box-shadow:0 0 0 2px color-mix(in srgb, var(--hik-accent) 70%, white 10%), 0 12px 26px rgba(0,0,0,0.24); }
-          .hik-grid-tile.motion { box-shadow:0 0 0 2px rgba(255,80,80,0.55), 0 12px 26px rgba(0,0,0,0.24); }
-          .hik-grid-tile.promoted.motion { box-shadow:0 0 0 2px rgba(255,80,80,0.75), 0 16px 28px rgba(0,0,0,0.26); }
           .hik-grid-media-host { position:absolute; inset:0; display:block; }
           .hik-grid-media-host > * { width:100%; height:100%; display:block; }
           .hik-grid-media-host hui-image, .hik-grid-media-host ha-card, .hik-grid-media-host img, .hik-grid-media-host video, .hik-grid-media-host iframe { width:100% !important; height:100% !important; object-fit:cover; background:#000; }
-          .hik-grid-tile-overlay { position:absolute; inset:8px 8px auto 8px; display:flex; gap:8px; flex-wrap:wrap; pointer-events:none; z-index:1; }
-          .hik-grid-tile-footer { position:absolute; inset:auto 10px 10px 10px; z-index:1; display:flex; justify-content:space-between; gap:10px; align-items:center; padding:8px 10px; border-radius:12px; background:rgba(10,14,20,0.42); border:1px solid rgba(255,255,255,0.08); backdrop-filter:blur(10px); color:var(--primary-text-color); font-size:11px; font-weight:700; }
-          .hik-grid-tile-footer.focused { font-size:12px; }
           .hik-video-media-topcenter { position:absolute; top:0; left:50%; transform:translateX(-50%); display:flex; gap:var(--hik-ov-gap); pointer-events:auto; align-items:center; justify-content:center; z-index:2; padding:0 8px; }          .hik-video-media-topright { position:absolute; top:0; right:0; display:flex; gap:var(--hik-ov-gap); pointer-events:auto; align-items:flex-start; flex-wrap:wrap; justify-content:flex-end; max-width:min(72%, 900px); z-index:2; }
           .hik-status-pills-overlay { position:absolute; top:0; left:0; display:flex; gap:6px; align-items:center; pointer-events:auto; z-index:2; flex-wrap:wrap; max-width:min(88%, 760px); }
           .hik-version-chip, .hik-status-pill-btn, .hik-status-pill-indicator { min-height:18px; padding:0 7px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; font-size:10px; font-weight:700; letter-spacing:0.04em; line-height:1; color:rgba(255,255,255,0.92); background:rgba(10,14,20,0.34); border:1px solid rgba(255,255,255,0.10); backdrop-filter:blur(10px) saturate(1.1); box-shadow:0 6px 16px rgba(0,0,0,0.20); white-space:nowrap; }
@@ -7137,9 +7280,6 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
             .hik-video-refocus-btn { left:12px; }
             .hik-video-refocus-btn span { font-size:12px; }
             .hik-video-media-topcenter { top:6px; }
-            .hik-grid-view { grid-template-rows:minmax(0, 1.4fr) auto; gap:8px; padding:8px; }
-            .hik-grid-secondary-row { grid-template-columns:1fr 1fr; gap:8px; }
-            .hik-grid-view.promoted { grid-template-rows:minmax(0, 1fr) minmax(96px, 28%); }
             .hik-video-media-topright { top:46px; gap:6px; max-width:calc(100% - 12px); }
             .hik-video-audio-state { font-size:11px; }
             .hik-video-volume-rail.compact { min-width:132px; }
@@ -7209,17 +7349,21 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
             background:color-mix(in srgb,var(--hik-accent) 16%,var(--hc-bg)); border-color:var(--hik-accent); }
           .hc-shell .hc-action[aria-pressed="true"] ha-icon { color:var(--hik-accent); }
           .hc-shell .hik-video-block:not(.is-mini) { min-height:0; border-radius:14px; box-shadow:none; }
-          .hc-shell .hik-video-block:has(.hik-grid-tile) { min-height:290px; aspect-ratio:auto; height:max(290px,56cqw); }
-          .hc-shell .hik-grid-view.promoted { grid-template-rows:minmax(0,1fr) minmax(94px,27%); grid-template-columns:minmax(0,1fr); }
-          .hc-shell .hik-grid-secondary-row { display:flex; overflow-x:auto; gap:8px; scrollbar-width:thin; }
-          .hc-shell .hik-grid-tile.secondary { min-height:0; flex:1 0 min(46%,160px); }
-          .hc-shell .hik-grid-tile :is(.hik-video-badge,.hik-grid-tile-footer) { color:#fff; background:rgba(12,20,32,.8); }
-          .hc-shell .hik-grid-tile .hik-video-badge.recording { background:#a01829; }
-          .hc-shell .hik-grid-tile-overlay { flex-wrap:wrap; }
-          .hc-shell .hik-grid-view + .hc-media { top:16px; right:16px; bottom:auto; }
-          .hc-shell .hik-grid-primary .hik-grid-tile-overlay { right:56px; }
-          .hc-shell .hik-grid-tile.secondary .hik-grid-tile-overlay { inset:5px 4px auto; }
-          .hc-shell .hik-grid-tile.secondary .hik-video-badge { font-size:11px; max-width:100%; white-space:normal; padding:3px 6px; }
+          .hc-shell .hik-video-block:has(.hik-grid-tile) { min-height:0; aspect-ratio:auto; height:auto; background:var(--hc-layer); }
+          .hc-shell .hik-grid-view { display:grid; position:relative; padding:10px; gap:8px;
+            grid-template-columns:repeat(var(--grid-cols),minmax(0,1fr)); grid-template-rows:minmax(42px,auto); }
+          .hc-shell .hc-grid-title { grid-column:1/-1; align-self:center; padding:0 52px 0 4px; font-weight:600; }
+          .hc-shell .hik-grid-view .hik-grid-tile { aspect-ratio:16/9; width:100%; min-height:90px; border-radius:10px;
+            position:relative; overflow:hidden; background:#111923; cursor:pointer; }
+          .hc-shell .hik-grid-tile:hover { box-shadow:0 0 0 1px var(--hik-accent); }
+          .hc-shell .hik-grid-media-host { pointer-events:none; }
+          @container hik-card (max-width:710px) {
+            .hc-shell .hik-grid-view { grid-template-columns:repeat(2,minmax(0,1fr)); }
+          }
+          @container hik-card (max-width:310px) {
+            .hc-shell .hik-grid-view { grid-template-columns:minmax(0,1fr); }
+          }
+          .hc-shell .hik-grid-view + .hc-media { top:7px; right:8px; bottom:auto; }
           .hc-shell .hik-video-block.is-mini { --primary-text-color:white; }
           .hc-shell .hik-video-accessory-wrap { position:relative; margin:0; }
           .hc-shell .hik-debug-dashboard :is(input,button) { min-height:44px; }
@@ -7260,6 +7404,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-feed::before { content:""; display:inline-block; border-radius:100%; width:8px; height:8px; margin-right:6px; background:#ffbf51; }
           .hc-feed.live::before { background:#4de0a4; }
           .hc-feed.recorded::before { background:#82bcff; }
+          .hc-shell #hc-playback-empty { position:absolute; inset:0; background:#000; }
           .hc-play-status { padding:6px 12px; border-radius:16px; font-weight:650;
             background:color-mix(in srgb,var(--hik-accent) 13%,var(--hc-bg)); }
           .hc-seeking { position:absolute; z-index:5; top:50%; left:50%; transform:translate(-50%,-50%);
@@ -7342,8 +7487,45 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-dock .hik-alarm-value.good,.hc-dock .is-clear { color:var(--hc-ok); }
           .hc-dock .hik-alarm-value.neutral { color:var(--hc-muted); }
           .hc-dock .hik-audio-terminal-shell { width:100%; margin:0; }
-          .hc-shell .hc-sentinel { display:grid; gap:8px; margin-bottom:12px; overflow-wrap:anywhere; }
-          .hc-sentinel .hc-action { justify-self:start; }
+          .hc-shell .hc-sentinel { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; overflow-wrap:anywhere;
+            background:var(--hc-bg); margin-bottom:16px; }
+          .hc-sentinel-title { font-size:18px; letter-spacing:-.3px; }
+          .hc-shell .hc-sentinel-title ha-icon,.hc-shell .hc-heard ha-icon { color:var(--hik-accent); }
+          .hc-shell .hc-sentinel .hc-secondary { color:var(--hc-muted); }
+          .hc-shell .hc-sentinel .hc-good { color:var(--hc-ok); }
+          .hc-shell .hc-sentinel .hc-warn { color:var(--hc-warning); }
+          .hc-mics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,162px),1fr)); gap:8px; }
+          .hc-shell .hc-sentinel .hc-mic { display:grid; grid-template-columns:minmax(0,1fr); gap:10px;
+            text-align:left; padding:12px; min-width:0; font-size:14px; align-content:space-between; color:var(--hc-ink); }
+          .hc-shell .hc-mic[aria-pressed="true"] { border-color:var(--hik-accent); background:var(--hc-tint); }
+          .hc-shell .hc-sentinel .hc-mic:disabled { opacity:1; border-style:dashed; }
+          .hc-mic-title { line-height:1.45; }
+          .hc-mic-title b { font-size:12px; color:var(--hc-muted); font-variant-numeric:tabular-nums; margin-right:4px; }
+          .hc-mic-readout { display:flex; justify-content:space-between; align-items:center; gap:4px; font-size:12px; font-weight:500; }
+          .hc-mic-readout strong { font-size:13px; font-variant-numeric:tabular-nums; }
+          .hc-meter { display:block; position:relative; height:12px; border-radius:3px; background:var(--hc-line); }
+          .hc-meter::before { content:""; position:absolute; inset:0; border-radius:inherit;
+            background:linear-gradient(90deg,var(--hik-accent),var(--hc-ok) 55%,var(--hc-warning) 84%,var(--hc-red));
+            clip-path:inset(0 calc(100% - var(--level)) 0 0); mask:repeating-linear-gradient(to right,#000 0 5px,transparent 5px 7px); }
+          .hc-meter i { position:absolute; top:-2px; bottom:-2px; width:2px; margin-left:-1px; border-radius:1px; background:var(--hc-ink); }
+          .hc-heard { border-top:1px solid var(--hc-line); padding-top:12px; }
+          .hc-audio-selected { margin:0 0 10px; font-size:15px; }
+          .hc-sound { position:absolute; top:10px; right:10px; z-index:5; pointer-events:none; display:flex;
+            align-items:center; gap:7px; border-radius:18px; padding:6px 11px; color:#fff; background:rgba(8,17,26,.88);
+            border:1px solid #ffffff38; box-shadow:0 2px 10px #0003; font-size:13px; max-width:calc(100% - 85px); }
+          .hc-sound ha-icon { color:#69e3bb; --mdc-icon-size:19px; }
+          .hc-sound span { color:#baffea; font-variant-numeric:tabular-nums; }
+          .hc-shell .is-mini .hc-sound { right:50%; transform:translateX(50%); top:6px; width:max-content; max-width:94%; }
+          .hik-grid-tile .hc-sound { top:4px; right:4px; max-width:calc(100% - 8px); padding:3px 6px; font-size:11px; }
+          .hik-grid-tile .hc-sound :is(ha-icon,span) { display:none; }
+          @container hik-card (max-width:740px) {
+            .hc-mics { grid-template-columns:repeat(2,minmax(0,1fr)); }
+            .hc-shell .hc-nav .hc-action { flex-direction:column; gap:4px; padding:7px 2px; font-size:12px; }
+          }
+          @container hik-card (max-width:398px) {
+            .hc-mics { grid-template-columns:1fr; }
+            .hc-shell .hc-nav:has(#hc-audio) { grid-auto-flow:row; grid-template-columns:repeat(3,minmax(0,1fr)); }
+          }
           .hc-dock .hik-storage-terminal-actions,.hc-dock .hik-alarm-terminal-actions { flex-wrap:wrap; }
           .hc-shell .hc-dock .hik-video-media-btn { box-shadow:none; }
           .hc-dock .hik-meta { grid-template-columns:repeat(auto-fit,minmax(min(100%,108px),1fr)); }
@@ -7357,12 +7539,10 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           @container hik-card (max-width:610px) {
             .hc-control-body { flex-direction:column; gap:12px; }
             .hc-control-body.speed-left { flex-direction:column-reverse; }
-            .hc-shell .hc-nav .hc-action { flex-direction:column; gap:4px; padding:7px 2px; font-size:12px; }
             .hc-tools { grid-template-columns:repeat(2,minmax(0,1fr)); }
             .hc-shell .hc-tools .hc-action { padding:8px 4px; font-size:13px; }
             .hc-play .hc-fields { grid-template-columns:1fr 1fr; }
             .hc-play .hc-fields label:first-child { grid-column:1/-1; }
-            .hc-shell .hik-grid-tile.secondary :is(.hik-grid-tile-footer,.hik-video-badge:not(:first-child)) { display:none; }
           }
           @container hik-card (max-width:300px) {
             .hc-shell .hc-nav { grid-auto-flow:row; grid-template-columns:1fr 1fr; }
@@ -7413,7 +7593,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-option:disabled .hc-option-state { color:var(--hc-warning); }
           .hc-shell .hc-recent { display:flex; gap:6px; flex-wrap:wrap; }
           .hc-shell .hc-recent button { flex:1 0 auto; font-size:13px; min-height:44px; padding:6px 8px; }
-          .hc-shell .hik-grid-tile.secondary .hc-tile-label { position:absolute; inset:auto 0 0; display:flex; align-items:center;
+          .hc-shell .hik-grid-tile .hc-tile-label { position:absolute; inset:auto 0 0; display:flex; align-items:center;
             padding:18px 8px 6px; gap:6px; color:white; font-size:12px; background:linear-gradient(transparent,rgba(0,0,0,.84)); pointer-events:none; }
           .hc-tile-label strong { font-variant-numeric:tabular-nums; flex:none; }
           .hc-tile-label ha-icon { color:#ffcc72; --mdc-icon-size:17px; flex:none; }
@@ -7458,14 +7638,17 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
               </div>
               ${cameras.length > 1 ? `<div class="hc-pair hc-view-switch">
                 ${action("hik-overlay-cycle-prev","chevron-left","Previous camera",{iconOnly:true})}
-                ${action("hik-overlay-grid-toggle","view-grid-outline","Grid view",{iconOnly:true,active:this._gridMode})}
+                ${action("hik-overlay-grid-toggle","view-grid-outline",this._gridMode ? "Return to single camera" : "Grid view",{iconOnly:true,active:this._gridMode})}
                 ${action("hik-overlay-cycle-next","chevron-right","Next camera",{iconOnly:true})}
               </div>` : ""}
             </header>` : ""}
           ${showCameraChips ? this._renderCameraPicker(cameras, this._unavailableCameras()) : ""}
-                <div class="hik-video-block ${playbackActive ? "is-playback" : "is-live"} ${isMiniMode ? "is-mini" : ""}"${miniVideoBlockAttrs}>
-                  ${this._gridMode ? this._renderGridView() : `<div id="hikvision-video-host"></div>`}
+                <div class="hik-video-block ${playbackActive || emptyPlayback ? "is-playback" : "is-live"} ${isMiniMode ? "is-mini" : ""}"${miniVideoBlockAttrs}>
+                  ${this._gridMode ? this._renderGridView() : emptyPlayback
+                    ? '<div id="hc-playback-empty" aria-hidden="true"></div>'
+                    : '<div id="hikvision-video-host"></div>'}
                   ${controls ? controls.pad : ""}
+                  ${online && !this._gridMode && !emptyPlayback && !playbackActive && !playbackState.requestBusy ? this._soundCaption(cam) : ""}
                   ${isMiniMode ? `
                   <div class="hik-video-media-overlay${miniPtz ? " has-ptz" : ""}">
                     ${miniPtz && !ptz ? `<div class="hc-mini-help" role="status" hidden>PTZ unavailable. ${this.escapeHtml(ptzUnsupportedReason || "The bridge has not confirmed PTZ support for this channel.")}</div>` : ""}
@@ -7491,7 +7674,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
                       </div>
                     ` : ""}
                   </div>` : `
-                  ${!this._gridMode ? `
+                  ${!this._gridMode && !emptyPlayback ? `
                     <div class="hc-feed ${playbackActive ? "recorded" : online ? "live" : "offline"}">
                       ${playbackActive ? `${this._recordingStatus(playbackState,true)} · Start ${this.escapeHtml(this._playbackTickerText().replace("T"," ") || "unknown")}` :
                         !online ? "Offline" : streamMode === "snapshot" ? "Snapshot" : "Live"}
@@ -7499,21 +7682,22 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
                   ${!this._gridMode && (playbackState.requestBusy || playbackState.seekToken?.settled) ? `
                     <div class="hc-seeking" role="status">${this._recordingStatus(playbackState,playbackActive)}
                       ${playbackState.pendingTime ? `<br>${this.escapeHtml(playbackState.pendingTime.replace("T"," "))}` : ""}</div>` : ""}
-                  <div class="hc-media">
+                  ${emptyPlayback ? "" : `<div class="hc-media">
                     ${!this._gridMode ? `
                       ${action("hik-speaker-toggle-overlay",this._speakerEnabled ? "volume-high" : "volume-off",this._speakerEnabled ? "Mute" : "Unmute",{iconOnly:true,active:this._speakerEnabled})}
                       ${this._speakerEnabled ? `<input type="range" aria-label="Volume" id="hik-volume-overlay" min="0" max="100" value="${Math.round(this._volume)}">` : ""}
                       ${!playbackActive ? action("hc-snapshot","camera-outline","Take snapshot",{iconOnly:true}) : ""}
                     ` : ""}
                     ${action("hik-overlay-fullscreen","fullscreen","Toggle fullscreen",{iconOnly:true})}
-                  </div>`}
+                  </div>`}`}
             </div>
           ${!isMiniMode ? `
             <div class="hc-nav" role="group" aria-label="Camera tools">
               ${allowControls ? action("hc-controls","axis-arrow","PTZ",{active:pane==="ptz",disabled:playbackActive}) : ""}
               ${playbackPanelSupported ? action("hik-overlay-playback-toggle","play-circle-outline","Playback",{active:pane==="playback"}) : ""}
               ${alarmEnabled ? action("hik-overlay-alarm-toggle","bell-outline","Alarms",{active:pane==="alarm",style:alarms.activeCount ? "hc-alarming" : ""}) : ""}
-              ${action("hc-more","dots-horizontal","More",{active:!!this._debugOverlayOpen || (!!this._videoAccessoryPanel && pane!=="alarm")})}
+              ${this.config.show_audio_sentinel !== false ? action("hc-audio","waveform","Sentinel",{active:pane==="audio_console"}) : ""}
+              ${action("hc-more","dots-horizontal","More",{active:!!this._debugOverlayOpen || (!!this._videoAccessoryPanel && pane!=="alarm" && (pane!=="audio_console" || this.config.show_audio_sentinel === false))})}
             </div>
             ${!online && !this._gridMode ? `<div class="hc-row hc-warning" role="status">Camera offline
               <button type="button" class="hc-action" data-video-retry>Retry</button></div>` : ""}
@@ -7573,9 +7757,15 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       this._renderedView = { key: viewKey, opening, content };
       this._makePanelsExpandable();
     }
-    this.renderVideo(refs.camera, streamMode, playbackActive, playbackIndicator.paused, camAttrs.playback_requested_time);
+    if (emptyPlayback) {
+      // Invalidate pending player creation as well as disconnecting an existing live stream.
+      if (this._videoCard || this._videoMount || this._videoSignature) this._cleanupVideoCard();
+      this._videoSignature = null;
+    } else {
+      this.renderVideo(refs.camera, streamMode, playbackActive, playbackIndicator.paused, camAttrs.playback_requested_time);
+      this._syncMediaAudio();
+    }
     this._watchRecording(playbackState, playbackActive);
-    this._syncMediaAudio();
     this._syncMiniCameraCycle({ playbackActive });
     if (unchanged) {
       if (this._gridMode) this._gridVideoCards.forEach(card => { card.hass = this._hass; });
@@ -7604,6 +7794,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     this.querySelector("#hc-snapshot")?.addEventListener("click", () => this._takeSnapshot());
     this.querySelector("#hc-details")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("alarm"));
     this.querySelector("#hc-more")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("more"));
+    this.querySelector("#hc-audio")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("audio_console"));
     this.querySelector(".hc-advanced")?.addEventListener("toggle", e => { this._lensOpen = e.target.open; });
     this.querySelector(".hc-diagnostics")?.addEventListener("toggle", e => { this._diagnosticsOpen = e.target.open; });
     if (shell) shell.onkeydown = ev => {
@@ -7612,7 +7803,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       this._playbackOverlayVisible = false;
       this._toggleVideoAccessoryPanel("");
       this.querySelector(pane === "ptz" ? "#hc-controls" : pane === "playback" ? "#hik-overlay-playback-toggle" :
-        pane === "alarm" ? "#hik-overlay-alarm-toggle" : "#hc-more")?.focus({preventScroll:true});
+        pane === "alarm" ? "#hik-overlay-alarm-toggle" : pane === "audio_console" && this.config.show_audio_sentinel !== false ? "#hc-audio" : "#hc-more")?.focus({preventScroll:true});
     };
     this.querySelectorAll("[data-cam]").forEach((btn) => {
       const handler = (ev) => {
@@ -7867,7 +8058,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const bindOverlayCycle = (selector, delta) => {
       const btn = this.querySelector(selector);
       if (!btn) return;
-      btn.addEventListener("click", (ev) => {
+      btn.onclick = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
         const cams = this.cameras || [];
@@ -7875,19 +8066,21 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         const currentIndex = Math.max(0, Math.min(Number(this.selected || 0), cams.length - 1));
         const nextIndex = (currentIndex + delta + cams.length) % cams.length;
         this.selectCamera(nextIndex);
-      });
+      };
     };
     bindOverlayCycle("#hik-overlay-cycle-prev", -1);
     bindOverlayCycle("#hik-overlay-cycle-next", 1);
-    this.querySelector("#hik-overlay-grid-toggle")?.addEventListener("click", (ev) => {
+    const gridToggle = this.querySelector("#hik-overlay-grid-toggle");
+    if (gridToggle) gridToggle.onclick = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       this._gridMode = !this._gridMode;
+      if (this._gridMode) this._playbackOverlayVisible = false;
       if (!this._gridMode) {
         this._cleanupGridVideoCards();
       }
       this.render();
-    });
+    };
     this.querySelectorAll("[data-grid-focus]").forEach((btn) => {
       const focusHandler = (ev) => {
         ev.preventDefault();
@@ -8057,7 +8250,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     this.querySelector("#hik-playback-forward")?.addEventListener("click", () => this.seekPlayback(1));
     this.querySelector("#hik-playback-start-overlay")?.addEventListener("click", () => this._runPlayback(() => this.startPlayback()));
     this.querySelector("#hik-playback-stop-overlay")?.addEventListener("click", () => this._runPlayback(async () => {
-      await this.stopPlayback();
+      if (playbackActive || playbackState.seekToken) await this.stopPlayback();
       if (this.getPlaybackState() === playbackState) this._playbackOverlayVisible = false;
     }, true));
     this.querySelector("#hik-playback-pause-overlay")?.addEventListener("click", () => this.pausePlayback());
@@ -8122,7 +8315,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       if (searchCursor != null) target?.setSelectionRange?.(searchCursor, searchCursor);
       if (!target && focusId.startsWith("hik-overlay-")) this.querySelector(".hc-dock button, #hc-debug-search")?.focus({preventScroll:true});
       if (!target && focusId.endsWith("-overlay-close")) {
-        this.querySelector(focusId === "hik-alarm-overlay-close" ? "#hik-overlay-alarm-toggle" : "#hc-more")?.focus({preventScroll:true});
+        this.querySelector(focusId === "hik-alarm-overlay-close" ? "#hik-overlay-alarm-toggle" :
+          focusId === "hik-audio-console-overlay-close" && this.config.show_audio_sentinel !== false ? "#hc-audio" : "#hc-more")?.focus({preventScroll:true});
       }
     }
   }

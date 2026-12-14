@@ -45,7 +45,7 @@ async function main() {
         const id = "camera.demo_camera_"+n;
         entities[id] = {platform:"ha_hikvision_bridge",config_entry_id:"demo"};
         states[id] = {state:"streaming",attributes:{entry_id:"demo",channel:String(n),
-          friendly_name:"Camera "+n,online:true,ptz_supported:true,stream_mode:"webrtc"}};
+          friendly_name:"Camera "+n,online:true,ptz_supported:true,playback_supported:true,stream_mode:"webrtc"}};
       }
       states["sensor.audio"] = {state:"idle",attributes:{entry_id:"demo",channel:"1",
         bridge_role:"audio_native_stream_status",frames_ingested:0,sample_count:0}};
@@ -90,8 +90,33 @@ async function main() {
     await page.click("#hik-overlay-cycle-next");
     await page.waitForSelector('test-player[data-camera="camera.demo_camera_2"]',{state:"attached"});
     assert.equal(await page.evaluate(()=>stats.removed),1);
-    await page.click("#hik-overlay-grid-toggle");
+    // Simulate an HA update while the grid switch is physically held down.
+    const toggle=page.locator("#hik-overlay-grid-toggle");
+    await toggle.scrollIntoViewIfNeeded();
+    const bounds=await toggle.boundingBox();
+    await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+    await page.mouse.down();
+    await page.evaluate(()=>{
+      states["camera.demo_camera_2"].attributes.friendly_name="Updated";
+      update();
+    });
+    await page.mouse.up();
     await page.waitForFunction(()=>card.querySelectorAll("test-player").length === 8);
+    assert.equal(await toggle.getAttribute("aria-pressed"),"true");
+    for(const width of [320,375,517,800,1280]){
+      await page.setViewportSize({width,height:1200});
+      const visible=await page.evaluate(w=>{
+        scroller.style.width=w+"px";
+        const view=card.querySelector("#hik-grid-view");
+        const frame=view.getBoundingClientRect();
+        return [...view.querySelectorAll("[data-grid-focus]")].filter(tile=>{
+          const box=tile.getBoundingClientRect();
+          return box.width>0 && box.height>0 && box.left>=frame.left && box.right<=frame.right &&
+            box.top>=frame.top && box.bottom<=frame.bottom && tile.querySelector("test-player");
+        }).length;
+      },width);
+      assert.equal(visible,8,"All eight tiles fit the grid at "+width);
+    }
     const grid = await page.evaluate(async () => {
       const removed = stats.removed;
       states["camera.demo_camera_5"].attributes.friendly_name = "Renamed";
@@ -103,8 +128,49 @@ async function main() {
     assert.deepEqual(grid,{removed:0,players:8,renamed:true});
     console.log("Camera switch and grid", grid);
 
+    await page.locator("[data-grid-focus]").nth(7).click();
+    assert.equal(await page.evaluate(()=>card.selectedCamera.channel),"8");
     await page.click("#hik-overlay-grid-toggle");
+    await page.waitForSelector('#hikvision-video-host test-player[data-camera="camera.demo_camera_8"]',{state:"attached"});
+    console.log("Grid survives a mid-click update, fits all feeds, and returns to the selected camera");
+    await page.click("#hik-overlay-cycle-next");
+    await page.waitForSelector('#hikvision-video-host test-player[data-camera="camera.demo_camera_1"]',{state:"attached"});
+    await page.click("#hik-overlay-playback-toggle");
+    await page.click("#hc-ago-15");
+    await page.evaluate(()=>{ for (let i=0;i<5;i++) update(); });
+    assert.equal(await page.locator("test-player, .hc-feed, .hc-media").count(),0);
+    assert.equal(await page.locator("#hc-playback-empty").count(),1);
+    await page.click("#hik-playback-stop-overlay");
     await page.waitForSelector("#hikvision-video-host test-player",{state:"attached"});
+    console.log("Idle playback disconnects video until Return to live");
+    await page.evaluate(()=>{
+      Object.assign(states["sensor.audio"].attributes,{sentinel_enabled:true,sentinel_total:8,
+        sentinel_listening:["1"],sentinel_missing:["2","3","4","5","6","7","8"],
+        native_stream_last_audio:new Date().toISOString(),
+        sentinel_last:{channel:"1",label:"birdsong",confidence:.86,timestamp:Date.now()/1000}});
+      states["sensor.audio"].state="running";
+      states["sensor.level"]={state:"0",attributes:{entry_id:"demo",channel:"1",bridge_role:"audio_level"}};
+      window.livePlayer=card.querySelector("test-player");
+      update();
+    });
+    await page.click("#hc-audio");
+    assert.equal(await page.locator(".hc-mic").count(),8);
+    assert.match(await page.locator(".hc-sound").innerText(),/Birdsong/);
+    await page.evaluate(()=>{
+      states["sensor.level"].state="47";
+      states["sensor.audio"].attributes.sentinel_last.timestamp=Date.now()/1000-7.7;
+      for(const event of card._sounds.values()) event.at-=7700;
+      update();
+    });
+    assert.match(await page.locator("#hc-mic-0").innerText(),/47%/);
+    await page.waitForSelector(".hc-sound",{state:"detached"});
+    assert.ok(await page.evaluate(()=>livePlayer.isConnected && livePlayer===card.querySelector("test-player")));
+    await page.click("#hc-mic-7");
+    assert.equal(await page.evaluate(()=>card.selectedCamera.channel),"8");
+    await page.click("#hc-audio");
+    await page.click("#hik-overlay-cycle-next");
+    await page.waitForSelector('#hikvision-video-host test-player[data-camera="camera.demo_camera_1"]',{state:"attached"});
+    console.log("Sentinel shortcut, channel selection, meter update, caption expiry and player continuity passed");
     const mini = await page.evaluate(async () => {
       card.setConfig({card_mode:"mini",controls_mode:"toggle"});
       update();
@@ -122,6 +188,26 @@ async function main() {
     });
     assert.deepEqual(mini,{removed:0,open:true,closed:true});
     console.log("Mini card",mini);
+    for (const width of [240,320,375,517,800]) {
+      await page.setViewportSize({width,height:1000});
+      const count = await page.evaluate(w => {
+        scroller.style.width = w+"px";
+        scroller.style.height = "auto";
+        states["camera.demo_camera_8"].attributes.friendly_name="VeryLongCameraNameWithoutSpaces";
+        update();
+        const frame = card.getBoundingClientRect();
+        return [...card.querySelectorAll(".hik-mini-camera-pill")].filter(button=>{
+          const box = button.getBoundingClientRect();
+          const text = button.querySelector(".hik-mini-camera-pill-label");
+          return box.width && box.left>=frame.left && box.right<=frame.right && box.bottom<=frame.bottom &&
+            text.scrollWidth<=text.clientWidth && text.scrollHeight<=text.clientHeight;
+        }).length;
+      },width);
+      assert.equal(count,8);
+    }
+    await page.click('.hik-mini-camera-pill[data-cam="7"]');
+    assert.equal(await page.evaluate(()=>card.selectedCamera.channel),"8");
+    console.log("All eight mini buttons fit and the last channel can be selected");
     assert.deepEqual(errors,[]);
   } finally {
     await browser.close();
