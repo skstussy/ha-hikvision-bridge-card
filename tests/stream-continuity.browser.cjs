@@ -77,6 +77,8 @@ async function main() {
         await new Promise(requestAnimationFrame);
         positions.add(scroller.scrollTop);
       }
+      // Allow the bounded trailing audio refresh to flush the last sample.
+      await new Promise(resolve=>setTimeout(resolve,200));
       return {top, positions:[...positions], retained, same:player === card.querySelector("test-player"),
         frames:card.querySelector(".hik-audio-console-overlay").innerText.includes("625"), ...stats};
     });
@@ -238,8 +240,77 @@ async function main() {
       for(const event of card._sounds.values()) event.at-=7700;
       update();
     });
-    assert.match(await page.locator("#hc-mic-0").innerText(),/47%/);
+    await page.waitForFunction(()=>card.querySelector("#hc-mic-0").innerText.includes("47%"));
     await page.waitForSelector(".hc-sound",{state:"detached"});
+    await page.evaluate(()=>{
+      window.commands=[];
+      window.refreshAudio=(level="63")=>{
+        const a=states["sensor.audio"].attributes;
+        a.frames_ingested++;
+        a.native_stream_last_audio=new Date().toISOString();
+        a.sentinel_dropped=7;
+        a.sentinel_diagnostics={timing_samples:1,windows:a.frames_ingested,analysed:20,model_ms:42};
+        states["sensor.level"].state=level;
+        card.hass={...card._hass,states:{...states},callService:async(_,service,data)=>commands.push({service,data})};
+      };
+      window.stopControl=card.querySelector("#hc-sentinel-all");
+      window.nextFrameCount=states["sensor.audio"].attributes.frames_ingested+30;
+      window.speakerControl=card.querySelector("#hik-speaker-toggle");
+      window.micControl=card.querySelector("#hc-mic-0");
+      for (let i=0;i<30;i++) refreshAudio();
+    });
+    await page.waitForFunction(()=>card.querySelector("#hc-mic-0").innerText.includes("63%"));
+    await page.waitForFunction(()=>card.innerText.includes("20 / "+nextFrameCount));
+    assert.deepEqual(await page.evaluate(()=>[stopControl.isConnected, speakerControl.isConnected,
+      micControl.isConnected, card.querySelector(".hik-audio-terminal-grid").innerText.includes(String(nextFrameCount))]),
+      [true,true,true,true]);
+    for (const id of ["#hc-sentinel-all","#hik-speaker-toggle","#hik-speaker-toggle-overlay"]) {
+      await page.hover(id);
+      await page.mouse.down();
+      await page.evaluate(()=>{ refreshAudio(); refreshAudio("29"); });
+      await page.waitForTimeout(180);
+      await page.mouse.up();
+      if (id==="#hc-sentinel-all") {
+        await page.waitForFunction(()=>commands.length===1);
+        assert.deepEqual(await page.evaluate(()=>commands),[{service:"audio_sentinel",data:{entry_id:"demo",enabled:false}}]);
+      } else {
+        assert.equal(await page.evaluate(()=>card._speakerEnabled),id==="#hik-speaker-toggle");
+      }
+    }
+    assert.ok(await page.evaluate(()=>livePlayer.isConnected && commands.length===1));
+    await page.waitForFunction(()=>card.querySelector("#hc-mic-0").innerText.includes("29%"));
+    console.log("Rapid meter updates preserve controls and clicks across pointer down/up");
+    // A generated stream exercises Chrome's real captureStream and Web Audio
+    // path without accessing the microphone, recorder or OS volume controls.
+    await page.evaluate(async()=>{
+      window.toneContext=new AudioContext();
+      const tone=toneContext.createOscillator();
+      const output=toneContext.createMediaStreamDestination();
+      tone.connect(output);
+      tone.start();
+      window.testMedia=document.createElement("video");
+      testMedia.hidden=true;
+      testMedia.muted=true;
+      testMedia.srcObject=output.stream;
+      livePlayer.append(testMedia);
+      await testMedia.play();
+      card._setVolume(25);
+    });
+    await page.click("#hik-speaker-toggle");
+    await page.waitForFunction(()=>card._audioMeterLevel>0 && card._audioGraphElement===testMedia);
+    assert.ok(await page.evaluate(()=>testMedia.muted && card._audioGraph.gain.gain.value>0));
+    await page.click("#hik-speaker-toggle-overlay");
+    await page.evaluate(()=>refreshAudio());
+    await page.waitForFunction(()=>card._sampleAnalyserPeak(card._audioGraph.analyser)===0);
+    assert.ok(await page.evaluate(()=>testMedia.muted && card._audioGraph.gain.gain.value===0 &&
+      card._speakerMeterTimer==null && card._audioMeterLevel===0));
+    await page.evaluate(async()=>{
+      card._teardownAudioGraph();
+      testMedia.srcObject=null;
+      testMedia.remove();
+      await toneContext.close();
+    });
+    console.log("Chrome routed a synthetic stream through one speaker path and muted the output");
     await page.evaluate(()=>{
       Object.assign(states["sensor.audio"].attributes,{
         sentinel_sound_options:["speech","birdsong","cough"],sentinel_sound_defaults:["speech","birdsong"],

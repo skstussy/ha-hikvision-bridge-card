@@ -257,6 +257,77 @@ test("Simultaneous sound events keep separate grid captions and clean up late su
   assert.equal(subscriptions,1);
 });
 
+test("Speaker uses one output, mutes immediately and cancels metering", () => {
+  const {card}=setup();
+  const media={captureStream(){throw Error("existing graph must be reused")},muted:false,volume:1};
+  const gain={gain:{value:0}};
+  card._audioGraphElement=media;
+  card._audioGraph={gain,context:{state:"running"},analyser:{fftSize:4,getByteTimeDomainData(a){a.fill(143);}}};
+  card._volume=20;
+  card._audioBoost=150;
+  card._setSpeakerEnabled(true);
+  assert.ok(Math.abs(gain.gain.value-.3)<1e-6);
+  assert.equal(media.muted,true);
+  assert.equal(media.volume,0);
+  assert.ok(card._speakerMeterTimer && card._audioMeterLevel>0);
+  card._setVolume(10);
+  assert.ok(Math.abs(gain.gain.value-.15)<1e-6);
+  assert.equal(media.muted,true);
+  card._setSpeakerEnabled(false);
+  assert.equal(gain.gain.value,0);
+  assert.equal(card._speakerMeterTimer,null);
+  assert.equal(card._audioMeterPeak,0);
+});
+
+test("Direct speaker fallback respects mute even after a delayed media sync", () => {
+  const {card}=setup();
+  const media={muted:true,paused:false};
+  card._volume=10;
+  card._findNestedMediaElement=()=>media;
+  card._setSpeakerEnabled(true);
+  assert.equal(media.volume,.1);
+  assert.equal(media.muted,false);
+  card._setSpeakerEnabled(false);
+  card._routeSpeaker(media);
+  assert.equal(media.muted,true);
+  card._talkRequested=true;
+  card._setSpeakerEnabled(true);
+  assert.equal(media.muted,true);
+});
+
+test("Sentinel pending controls show the requested direction across state changes", async () => {
+  const {card,render}=setup();
+  render();
+  const state={sentinel_enabled:true,sentinel_status:"running"};
+  const stop=card._runAudioAction("audio_sentinel",{enabled:false});
+  assert.match(card._renderRecorderAudio(state),/id="hc-sentinel-all"[^>]+disabled/);
+  state.sentinel_enabled=false;
+  state.sentinel_status="off";
+  assert.match(card._renderRecorderAudio(state),/Stopping…/);
+  await stop;
+  const start=card._runAudioAction("audio_sentinel",{enabled:true});
+  assert.match(card._renderRecorderAudio(state),/Starting…/);
+  await start;
+  assert.doesNotMatch(card._renderRecorderAudio(state),/Starting…/);
+});
+
+test("Recovered FFmpeg diagnostics remain distinct from live stream errors", () => {
+  const {card,states,render}=setup();
+  card._videoAccessoryPanel="audio_console";
+  states["sensor.stream"]={state:"running", attributes:{
+    entry_id:"A",channel:"1",bridge_role:"audio_native_stream_status",native_stream_warning_count:2,
+    native_stream_last_warning:"Missing packets <test>",native_stream_last_warning_at:new Date().toISOString(),
+    native_stream_last_audio:new Date().toISOString(),native_stream_dropped_chunks:3,
+    sentinel_enabled:true,sentinel_diagnostics:{timing_samples:8,step_ms:660,windows:24,analysed:21,
+      model_ms:300,executor_wait_ms:0,resume_ms:0}
+  }};
+  const html=render();
+  assert.match(html,/Analysis interval <b>660 ms/);
+  assert.match(html,/Missing packets &lt;test&gt;/);
+  assert.match(html,/Dropped audio chunks/);
+  assert.doesNotMatch(html,/Audio is arriving. Last warning/);
+});
+
 test("Sentinel selection scopes start and update commands to one recorder", async () => {
   const {card,states,calls,render}=setup();
   card._videoAccessoryPanel="audio_console";

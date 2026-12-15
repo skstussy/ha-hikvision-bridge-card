@@ -6,7 +6,7 @@
 
 View a single camera or a live grid in Home Assistant. Move a PTZ camera inside the video, find a recording, inspect alarms and select microphones for Audio Sentinel. Use the **full card** for all tools or a **mini card** for a compact live view.
 
-[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b12 notes](RELEASE-1.7.0b12.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
+[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b13 notes](RELEASE-1.7.0b13.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
 
 ## Install with HACS
 
@@ -14,7 +14,7 @@ View a single camera or a live grid in Home Assistant. Move a PTZ camera inside 
 2. Search HACS for **HA Hikvision Bridge Card**. If missing, add [this repository](https://github.com/skstussy/ha-hikvision-bridge-card) as a **Dashboard** repository using [Custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/). Download the card.
 3. Hard-refresh the dashboard. Add a manual card and paste a configuration below. Keep recorder URLs and passwords out of the YAML.
 
-**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b12` with bridge `1.2.0b9`.
+**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b13` with bridge `1.2.0b10`.
 
 ### Manual installation
 
@@ -116,6 +116,8 @@ With a compatible bridge, open **Sentinel → Choose sounds**. Search and select
 Select a microphone and open **30-day history**. Each count represents a Sentinel notification event. Select a day to review its labels and confidence scores and start available recordings ten seconds before an event. The most recent 512 details per day per camera are available, with full daily totals. A dash means no data. History begins with the updated bridge.
 
 An **Individual session** is separate from Sentinel. Use the named camera’s **Stop monitoring** button above the diagnostics to end that session. Muting speaker playback leaves monitoring unchanged.
+
+**Stopping…** confirms the card sent a stop request. Wait for **Off** to confirm shutdown. During monitoring, **Analysis interval** shows how often each microphone starts a new analysis window. The bridge can increase this from 480 to 975 ms under load. **Skipped audio windows** counts analysis work the recorder-wide worker could not keep up with. **Dropped audio chunks** shows losses during capture on the selected camera. Compare the last FFmpeg warning time with the last audio time to see whether audio has resumed.
 
 ## Troubleshooting
 
