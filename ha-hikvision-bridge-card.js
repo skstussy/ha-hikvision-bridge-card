@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b13";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b14";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -11,12 +11,16 @@ _toggleDebugExpand(entry) {
   this._queueRender();
 }
 
-_queueRender() {
+_queueRender(readingsOnly = false) {
   if (this._debugOverlayDrag || this._debugOverlayResize) {
     this._debugOverlayPendingRender = true;
     return;
   }
-  if (this._renderQueued === true) return;
+  if (this._renderQueued === true) {
+    if (!readingsOnly) this._queuedReadingsOnly = false;
+    return;
+  }
+  this._queuedReadingsOnly = readingsOnly;
   this._renderQueued = true;
   window.requestAnimationFrame(() => {
     this._renderQueued = false;
@@ -24,7 +28,7 @@ _queueRender() {
       this._debugOverlayPendingRender = true;
       return;
     }
-    this.render();
+    this.render(this._queuedReadingsOnly);
   });
 }
 
@@ -2666,7 +2670,7 @@ _toggleDebugFilter(kind, value) {
 
   findGlobalEntities() {
     const selected = this.selectedCamera;
-    const states = Object.fromEntries(Object.entries(this._hass?.states || {})
+    const states = Object.fromEntries((this._renderPass?.entries ?? Object.entries(this._hass?.states || {}))
       .filter(([entityId]) => !selected?.entry_id || this._entryForEntity(entityId) === selected.entry_id));
     const result = { dvr: null, storage: null, alarmStream: null, diskFull: null, diskError: null, alarmInputs: [] };
 
@@ -2769,7 +2773,7 @@ _toggleDebugFilter(kind, value) {
     const configured = this.config.cameras || [];
     const cameras = [];
 
-    Object.entries(states).forEach(([entityId, stateObj]) => {
+    (this._renderPass?.cameraEntries ?? Object.entries(states)).forEach(([entityId, stateObj]) => {
       if (!entityId.startsWith("camera.")) return;
       const attrs = stateObj.attributes || {};
       const channel = attrs.channel;
@@ -2811,7 +2815,9 @@ _toggleDebugFilter(kind, value) {
   }
 
   get cameras() {
-    if (!this._renderPass) return this._resolveCameras();
+    // Commands also resolve the selected camera outside render. Index once
+    // per lookup so each camera does not scan the entire HA state collection.
+    if (!this._renderPass) return this._withStateIndex(() => this._resolveCameras());
     return this._renderPass.cameras ??= this._resolveCameras();
   }
 
@@ -2823,7 +2829,7 @@ _toggleDebugFilter(kind, value) {
     return (this.config.cameras || []).map(item => {
       if (item.entry_id && this.config.entry_id && item.entry_id !== this.config.entry_id) return null;
       const entry = item.entry_id || this.config.entry_id;
-      const matches = Object.entries(this._hass?.states || {}).filter(([id, state]) =>
+      const matches = (this._renderPass?.cameraEntries ?? Object.entries(this._hass?.states || {})).filter(([id, state]) =>
         id.startsWith("camera.") && (!item.camera_entity || id === item.camera_entity)
         && (!entry || this._entryForEntity(id) === entry)
         && (item.channel == null || String(state.attributes?.channel) === String(item.channel)));
@@ -2871,7 +2877,7 @@ _toggleDebugFilter(kind, value) {
   // command, player, auto-cycle and grid selection path.
   _unavailableCameras() {
     const result = [];
-    for (const [id, state] of Object.entries(this._hass?.states || {})) {
+    for (const [id, state] of this._renderPass?.cameraEntries ?? Object.entries(this._hass?.states || {})) {
       if (!id.startsWith("camera.") || state.attributes?.bridge_role === "channel_zero" || this._cameraAvailable(state)) continue;
       const attrs = state.attributes || {};
       const platform = this._hass.entities?.[id]?.platform;
@@ -5429,7 +5435,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
     const receive = ({data, time_fired}) => {
       if (sub !== this._soundSubscription || !data?.sentinel) return;
       const camera = this.cameras.find(c => c.entry_id === data.entry_id && String(c.channel) === String(data.channel));
-      if (camera && this._rememberSound(camera, data, Date.parse(time_fired))) this._queueRender();
+      if (camera && this._rememberSound(camera, data, Date.parse(time_fired))) this._queueRender(true);
     };
     connection.subscribeEvents(receive, "ha_hikvision_bridge_audio_detected").then(stop => {
       if (this._soundSubscription === sub) sub.stop = stop;
@@ -5507,7 +5513,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
     });
     // Index just this recorder's audio sensors once. Camera IDs and channel
     // numbers can repeat across recorders, and video can be unavailable.
-    for (const [id,entity] of Object.entries(this._hass.states)) {
+    for (const [id,entity] of this._renderPass?.audioEntries ?? Object.entries(this._hass.states)) {
       const {bridge_role:role,channel} = entity.attributes || {};
       if (!id.startsWith("sensor.") || channel == null ||
           !["audio_level","audio_peak","audio_native_stream_status","sentinel_today"].includes(role) ||
@@ -5551,7 +5557,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
       </button>`;
     });
     if (this.isConnected && Number.isFinite(expiry)) this._meterTimer = window.setTimeout(() => {
-      if (this.isConnected && this._videoAccessoryPanel === "audio_console") this._queueRender();
+      if (this.isConnected && this._videoAccessoryPanel === "audio_console") this._queueRender(true);
     }, Math.max(1,expiry-Date.now()+1));
     return `<div class="hc-mics" role="group" aria-label="Microphone levels">${rows.join("")}</div>`;
   }
@@ -5909,7 +5915,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
   if (showMonitor && sentinel.receiving && this.isConnected) {
     // A stalled stream may have no further state changes to trigger a render.
     this._audioFreshnessTimer = window.setTimeout(() => {
-      if (this.isConnected && this._videoAccessoryPanel === "audio_console") this._queueRender();
+      if (this.isConnected && this._videoAccessoryPanel === "audio_console") this._queueRender(true);
     }, Math.max(1, sentinel.freshUntil - Date.now() + 1));
   }
   const confidencePct = Math.round(Math.max(0, Math.min(1, sentinel.confidence || 0)) * 100);
@@ -6151,7 +6157,26 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     `;
   }
 
-  renderVideo(cameraEntityId, streamMode, playbackMode = false, playbackPaused = false, playbackTime = "") {
+  _freezeRecording(host) {
+    // Keep only the decoded frame in this player. No image export, persistent
+    // storage or background video connection is needed while paused.
+    const video = this._findNestedSelector(host, "video");
+    if (!video?.videoWidth || !video.videoHeight || video.readyState < 2 || video.error) return null;
+    try {
+      const frame = document.createElement("canvas");
+      const scale = Math.min(1, 1920 / video.videoWidth, 1080 / video.videoHeight);
+      frame.width = Math.max(1, Math.round(video.videoWidth * scale));
+      frame.height = Math.max(1, Math.round(video.videoHeight * scale));
+      frame.setAttribute("aria-label", "Paused recording");
+      frame.style.objectFit = "contain";
+      frame.getContext("2d").drawImage(video, 0, 0, frame.width, frame.height);
+      return frame;
+    } catch {
+      return null;
+    }
+  }
+
+  renderVideo(cameraEntityId, streamMode, playbackMode = false, playbackPaused = false, playbackTime = "", pending = false) {
     if (this._gridMode) {
       if (this._videoCard || this._videoSignature) this._cleanupVideoCard();
       this._videoSignature = null;
@@ -6162,12 +6187,17 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
 
     const requestedMode = String(streamMode || this.config.video_mode || "rtsp_direct").toLowerCase();
     const useSnapshot = !playbackMode && requestedMode === "snapshot";
-    const signature = JSON.stringify({
+    const source = {
       entity: cameraEntityId || "",
+      camera: this._selectedKey,
       recording: playbackMode ? playbackTime : "",
       mode: playbackMode ? "playback" : requestedMode,
-      paused: playbackPaused ? 1 : 0,
-    });
+    };
+    const signature = JSON.stringify({...source, paused: playbackPaused ? 1 : 0});
+    // Resume can require a recorder round trip. Do not reconnect the old
+    // recording or discard its still frame while waiting for confirmation.
+    if (playbackMode && pending && !playbackPaused &&
+        this._videoSignature === JSON.stringify({...source, paused:1}) && host.querySelector?.("canvas")) return;
 
     if (this._lastRenderedVideoSignature !== signature) {
       this._lastRenderedVideoSignature = signature;
@@ -6182,9 +6212,12 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
 
     if (playbackPaused) {
       if (this._videoSignature !== signature) {
+        const frame = playbackMode && this._videoSignature === JSON.stringify({...source, paused:0})
+          ? this._freezeRecording(host) : null;
         this._cleanupVideoCard();
-        this._pushDebug("video", "warn", "playback_paused", "Playback render paused", { camera_entity: cameraEntityId || "" }, "frontend");
-        host.innerHTML = `<div class="hik-empty">Playback paused</div>`;
+        this._pushDebug("video", "info", "playback_paused", "Playback paused", { camera_entity: cameraEntityId || "" }, "frontend");
+        if (frame) host.replaceChildren(frame);
+        else host.innerHTML = '<div class="hik-empty" role="status">Paused · No decoded frame available</div>';
         this._videoSignature = signature;
       }
       return;
@@ -6926,6 +6959,42 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     return `<${tag} style="display:contents" data-audio-reading="${i}"></${tag}>`;
   }
 
+  // Preserve the accessibility tree as readings change. These slots contain
+  // generated readouts only. Parse in an inert template so unchanged custom
+  // elements (especially HA icons) are never disconnected or re-created.
+  _updateReading(slot, html) {
+    if (!slot.firstChild || !html) {
+      slot.innerHTML = html;
+      return;
+    }
+    const template = this._readingTemplate ??= document.createElement("template");
+    template.innerHTML = html;
+    const sync = (parent, fresh) => {
+      if (parent.childNodes.length !== fresh.childNodes.length) {
+        parent.replaceChildren(...fresh.childNodes);
+        return;
+      }
+      for (let i = 0; i < parent.childNodes.length; i++) {
+        const old = parent.childNodes[i], next = fresh.childNodes[i];
+        if (old.nodeName !== next.nodeName) {
+          old.replaceWith(next.cloneNode(true));
+        } else if (next.nodeType === 3) {
+          if (old.data !== next.data) old.data = next.data;
+        } else if (next.nodeType === 1) {
+          for (const name of old.getAttributeNames()) {
+            if (!next.hasAttribute(name)) old.removeAttribute(name);
+          }
+          for (const attr of next.attributes) {
+            if (old.getAttribute(attr.name) !== attr.value) old.setAttribute(attr.name, attr.value);
+          }
+          if (next.localName !== "ha-icon") sync(old, next);
+        }
+      }
+    };
+    sync(slot, template.content);
+    template.content.replaceChildren();
+  }
+
   render(fromHass = false) {
     if (!this._hass) return;
     if (this._releaseAudioPress) {
@@ -6934,20 +7003,28 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     }
     window.clearTimeout(this._audioRefresh);
     this._audioRefresh = null;
+    const readings = typeof document !== "undefined" && this._videoAccessoryPanel === "audio_console" ? [] : null;
+    this._withStateIndex(() => this._renderDashboard(fromHass), readings);
+  }
+
+  _withStateIndex(callback, readings = null) {
     // The HA state collection can contain thousands of unrelated entities.
     // Scope lookup caches to one synchronous pass, never to a camera session.
-    const channels = new Map();
-    for (const pair of Object.entries(this._hass.states || {})) {
+    const channels = new Map(), cameraEntries = [], audioEntries = [];
+    const entries = Object.entries(this._hass?.states || {});
+    for (const pair of entries) {
+      if (pair[0].startsWith("camera.")) cameraEntries.push(pair);
       const channel = pair[1]?.attributes?.channel;
       if (channel == null) continue;
+      if (pair[1].attributes.bridge_role && pair[0].startsWith("sensor.")) audioEntries.push(pair);
       const key = String(channel);
       if (!channels.has(key)) channels.set(key, []);
       channels.get(key).push(pair);
     }
     const outer = this._renderPass;
-    this._renderPass = {channels, readings:typeof document !== "undefined" && this._videoAccessoryPanel === "audio_console" ? [] : null};
+    this._renderPass = {channels, entries, cameraEntries, audioEntries, readings};
     try {
-      this._renderDashboard(fromHass);
+      return callback();
     } finally {
       this._renderPass = outer;
     }
@@ -8439,7 +8516,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       view.slots ??= this.querySelectorAll("[data-audio-reading]");
       for (const slot of view.slots) {
         const i = slot.dataset.audioReading;
-        if (view.readings?.[i] !== readings[i]) slot.innerHTML = readings[i];
+        if (view.readings?.[i] !== readings[i]) this._updateReading(slot, readings[i]);
       }
       view.readings = readings;
     }
@@ -8448,7 +8525,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       if (this._videoCard || this._videoMount || this._videoSignature) this._cleanupVideoCard();
       this._videoSignature = null;
     } else {
-      this.renderVideo(refs.camera, streamMode, playbackActive, playbackIndicator.paused, camAttrs.playback_requested_time);
+      this.renderVideo(refs.camera, streamMode, playbackActive, playbackIndicator.paused,
+        camAttrs.playback_requested_time, !!(playbackState.seekToken || playbackState.requestBusy));
       if (!unchanged) this._syncMediaAudio();
     }
     this._watchRecording(playbackState, playbackActive);

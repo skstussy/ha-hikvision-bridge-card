@@ -6,7 +6,7 @@
 
 View a single camera or a live grid in Home Assistant. Move a PTZ camera inside the video, find a recording, inspect alarms and select microphones for Audio Sentinel. Use the **full card** for all tools or a **mini card** for a compact live view.
 
-[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b13 notes](RELEASE-1.7.0b13.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
+[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b14 notes](RELEASE-1.7.0b14.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
 
 ## Install with HACS
 
@@ -14,7 +14,7 @@ View a single camera or a live grid in Home Assistant. Move a PTZ camera inside 
 2. Search HACS for **HA Hikvision Bridge Card**. If missing, add [this repository](https://github.com/skstussy/ha-hikvision-bridge-card) as a **Dashboard** repository using [Custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/). Download the card.
 3. Hard-refresh the dashboard. Add a manual card and paste a configuration below. Keep recorder URLs and passwords out of the YAML.
 
-**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b13` with bridge `1.2.0b10`.
+**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b14` with bridge `1.2.0b11`.
 
 ### Manual installation
 
@@ -93,7 +93,7 @@ This example is a 3×3 layout with an empty last cell. Slashes separate rows. Se
 
 **PTZ.** The in-video pad covers pan, tilt, home and zoom. Speed, **Set home**, presets, focus and iris stay below the full player where supported. Return home estimates position from timed moves. Reset the reference after a preset or uncertain movement. [PTZ guide](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/ptz.md).
 
-**Playback.** An idle playback window is blank. Choose a time in your browser's time zone and press **Play**. The panel shows loading, seeking and player state. The timeline needs known clip boundaries. The multiplier scales jump distance. **Pause** saves the position from your player. Jumps use the playhead when available. The grid labels recorded feeds **Playback**. **Return to live** restores the camera source for viewers of that entity. [Playback guide](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/playback.md).
+**Playback.** An idle playback window is blank. Choose a time in your browser's time zone and press **Play**. The panel shows loading, seeking and player state. The timeline needs known clip boundaries. The multiplier scales jump distance. **Pause** holds the last decoded frame on screen and saves the position from your player. If no frame is ready, the card tells you. Jumps use the playhead when available. The grid labels recorded feeds **Playback**. **Return to live** restores the camera source for viewers of that entity. [Playback guide](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/playback.md).
 
 **Sentinel.** Open **Sentinel → Choose cameras** as an administrator. Choose microphones and press **Start monitoring** or **Apply selection**. Only **All cameras, including new ones** includes future channels automatically. Select a microphone to view its camera. Detected sounds appear briefly over the matching feed, including mini and grid views. Monitoring runs on Home Assistant with the dashboard closed. Use **Stop Audio Sentinel** to stop it. [Set up notifications](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/audio-sentinel.md).
 

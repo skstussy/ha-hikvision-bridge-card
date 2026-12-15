@@ -264,6 +264,27 @@ async function main() {
     assert.deepEqual(await page.evaluate(()=>[stopControl.isConnected, speakerControl.isConnected,
       micControl.isConnected, card.querySelector(".hik-audio-terminal-grid").innerText.includes(String(nextFrameCount))]),
       [true,true,true,true]);
+    // Spaced updates must reach the DOM. A synchronous burst alone only
+    // exercises the throttle and misses churn within the individual readouts.
+    await page.evaluate(()=>{
+      window.originalMeter=micControl.querySelector(".hc-meter");
+      window.originalReadout=micControl.querySelector(".hc-mic-readout strong").firstChild;
+      window.detachedReadings=0;
+      window.readerObserver=new MutationObserver(records=>{
+        for (const r of records) detachedReadings+=r.removedNodes.length;
+      });
+      readerObserver.observe(micControl,{subtree:true,childList:true});
+    });
+    for (const level of ["14","48","65","81","20","63"]) {
+      await page.evaluate(level=>refreshAudio(level),level);
+      await page.waitForFunction(level=>micControl.textContent.includes(level+"%"),level);
+    }
+    assert.ok(await page.evaluate(()=>{
+      readerObserver.disconnect();
+      return originalMeter.isConnected && originalReadout.isConnected && originalReadout.data==="63%" &&
+        originalMeter.style.getPropertyValue("--level")==="63%" && detachedReadings===0;
+    }));
+    console.log("Spaced microphone updates preserve live meter and text nodes");
     for (const id of ["#hc-sentinel-all","#hik-speaker-toggle","#hik-speaker-toggle-overlay"]) {
       await page.hover(id);
       await page.mouse.down();
@@ -569,6 +590,41 @@ async function main() {
     assert.equal(await page.locator("#hik-playback-pause-overlay").isVisible(),true);
     assert.equal(await page.evaluate(()=>seekCalls.filter(s=>s.action==="playback_seek").length),1);
     console.log("A blocked recording starts on user gesture without a second recorder seek");
+    await page.evaluate(async()=>{
+      const player=card.querySelector("#hikvision-video-host test-player");
+      const source=document.createElement("canvas");
+      source.width=320;
+      source.height=180;
+      const context=source.getContext("2d");
+      const video=document.createElement("video");
+      video.muted=true;
+      video.srcObject=source.captureStream(10);
+      player.shadowRoot.replaceChildren(video);
+      context.fillStyle="#20bf40";
+      context.fillRect(0,0,source.width,source.height);
+      await video.play();
+      window.testRecording=video;
+    });
+    await page.waitForFunction(()=>testRecording.readyState>=2 && testRecording.videoWidth===320);
+    await page.click("#hik-playback-pause-overlay");
+    await page.waitForSelector("#hikvision-video-host canvas");
+    assert.ok(await page.evaluate(()=>{
+      window.still=card.querySelector("#hikvision-video-host canvas");
+      const [r,g,b]=still.getContext("2d").getImageData(100,60,1,1).data;
+      testRecording.srcObject.getTracks().forEach(track=>track.stop());
+      card.hass={...card._hass,states:{...states}};
+      return r<65 && g>150 && b<95 && !testRecording.isConnected && still.isConnected &&
+        card.querySelector("[data-playback-status]").textContent==="Paused";
+    }));
+    await page.click("#hik-playback-resume-overlay");
+    await page.waitForFunction(()=>seekCalls.filter(s=>s.action==="playback_seek").length===2);
+    await page.evaluate(()=>{
+      states[motionCamera].attributes.playback_requested_time=seekCalls.at(-1).data.timestamp;
+      card.hass={...card._hass,states:{...states}};
+    });
+    await page.waitForSelector("#hikvision-video-host test-player",{state:"attached"});
+    assert.ok(await page.evaluate(()=>!still.isConnected && !card.querySelector("#hikvision-video-host canvas")));
+    console.log("Pause keeps the decoded frame across updates and resume replaces it with the recording");
     assert.deepEqual(errors,[]);
   } finally {
     await browser.close();

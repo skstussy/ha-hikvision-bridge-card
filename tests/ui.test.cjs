@@ -295,6 +295,22 @@ test("Direct speaker fallback respects mute even after a delayed media sync", ()
   assert.equal(media.muted,true);
 });
 
+test("Sentinel stop resolves all eight cameras in one scan and uses fresh identity data",async()=>{
+  const {card,states,calls,render}=setup();
+  for(let channel=2;channel<=8;channel++){
+    states["camera.a_camera_"+channel]={state:"idle",attributes:{entry_id:"A",channel:String(channel)}};
+  }
+  render();
+  let scans=0;
+  card._hass.states=new Proxy(states,{ownKeys(obj){scans++;return Reflect.ownKeys(obj);}});
+  await card._callAudioSentinelService("audio_sentinel",{enabled:false});
+  assert.equal(scans,1);
+  assert.deepEqual(calls,[{service:"audio_sentinel",entry_id:"A",enabled:false}]);
+  states["camera.a_camera_1"].state="unavailable";
+  await card._callAudioSentinelService("audio_sentinel",{enabled:false});
+  assert.equal(calls.length,1);
+});
+
 test("Sentinel pending controls show the requested direction across state changes", async () => {
   const {card,render}=setup();
   render();
@@ -1072,6 +1088,15 @@ test("a forward jump uses the playhead even with an unsubmitted time edit", asyn
   state.currentTime = state.pendingTime = "2026-08-01T12:03:00";
   await card.seekPlayback(1);
   assert.equal(calls[0].timestamp,"2026-08-01T12:00:35.000Z");
+});
+
+test("pause never captures a missing, failed or undecoded frame",()=>{
+  const {card}=setup();
+  for(const video of [null,{videoWidth:64,videoHeight:36,readyState:1},
+    {videoWidth:64,videoHeight:36,readyState:4,error:{}}]){
+    card._findNestedSelector=()=>video;
+    assert.equal(card._freezeRecording({}),null);
+  }
 });
 
 test("resume restores the media position captured before detaching the player", async () => {
