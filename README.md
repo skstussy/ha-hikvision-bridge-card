@@ -6,7 +6,7 @@
 
 View a single camera or a live grid in Home Assistant. Move a PTZ camera inside the video, find a recording, inspect alarms and select microphones for Audio Sentinel. Use the **full card** for all tools or a **mini card** for a compact live view.
 
-[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b8 notes](RELEASE-1.7.0b8.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
+[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b9 notes](RELEASE-1.7.0b9.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
 
 ## Install with HACS
 
@@ -14,7 +14,7 @@ View a single camera or a live grid in Home Assistant. Move a PTZ camera inside 
 2. Search HACS for **HA Hikvision Bridge Card**. If missing, add [this repository](https://github.com/skstussy/ha-hikvision-bridge-card) as a **Dashboard** repository using [Custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/). Download the card.
 3. Hard-refresh the dashboard. Add a manual card and paste a configuration below. Keep recorder URLs and passwords out of the YAML.
 
-**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b8` with bridge `1.2.0b5`.
+**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b9` with bridge `1.2.0b6`.
 
 ### Manual installation
 
@@ -88,7 +88,11 @@ The visual editor preserves custom camera lists. Existing `lens_stop_safeguard` 
 
 **Sentinel.** Open **Sentinel → Choose cameras** as an administrator. Choose microphones and press **Start monitoring** or **Apply selection**. Only **All cameras, including new ones** includes future channels automatically. Select a microphone to view its camera. Detected sounds appear briefly over the matching feed, including mini and grid views. Monitoring runs on Home Assistant with the dashboard closed. Use **Stop Audio Sentinel** to stop it. [Set up notifications](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/audio-sentinel.md).
 
-**Alarms.** Check the connection, messages received, events applied and reported alarm states. A connected recorder can have unreported inputs. **Incomplete coverage** means some signals are unknown. Storage health comes from a separate poll. [Understanding alarm coverage](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/entities.md).
+**Alarms.** Check the connection, messages received, events applied and reported alarm states. A connected recorder can have unreported inputs. **Awaiting alarm reports** means no states have been reported for the selected camera and recorder yet. Expand **Recent messages** to inspect up to 50 notifications across the recorder and see why a message was applied or skipped. The list resets on reconnect. Older bridge versions only provide counters. Storage health comes from a separate poll. [Understanding alarm coverage](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/entities.md).
+
+**Debug log.** Enable **Show unified debug dashboard** in the full card editor, then open **More → Debug log**. Keep it open while reproducing an issue. The log records changes in the number of available cameras, including temporary losses. Bridge events require administrator access and debug logging in the integration options. Alarm message counts are separate from debug events.
+
+Search or combine severity and category filters. Select an event for its details. Scrolling down pauses automatic following. Choose **Follow latest** to return to the newest event. **Copy matches** and **Download matches** include all matching events in the buffer, including older rows. **Clear card events** keeps bridge events. Review exports for private information before sharing them. Close the panel when finished to reduce browser load.
 
 **More.** Find stream settings, camera and recorder information, storage, audio and diagnostics here. Individual monitoring under **More → Audio** is separate from recorder-wide Sentinel. The card has speaker playback only and provides no talkback.
 

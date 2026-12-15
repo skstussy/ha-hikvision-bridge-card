@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b8";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b9";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -242,10 +242,6 @@ _pushDebugEntry(entry) {
     this._debugDashboardOpen = this._debugDashboardOpen ?? (this.config?.debug?.default_open === true);
     this._debugFollowLatest = this._debugFollowLatest !== false;
     this._debugTraceSeq = Number.isFinite(this._debugTraceSeq) ? this._debugTraceSeq : 0;
-    this._lastDebugSnapshot = this._lastDebugSnapshot || null;
-    this._debugSnapshotPulseMap = this._debugSnapshotPulseMap || {};
-    this._debugSnapshotLastActivityAt = Number.isFinite(this._debugSnapshotLastActivityAt) ? this._debugSnapshotLastActivityAt : 0;
-    this._debugViewState = this._debugViewState || { feedScrollTop: 0, terminalBodyScrollTop: 0, feedAtBottom: true };
     this._panelOpenState = this._panelOpenState || {};
     this._pickerOpen = false;
     this._pickerQuery = "";
@@ -1177,7 +1173,6 @@ _pushDebugEntry(entry) {
   }
 
   _buildDebugSnapshot(camAttrs = null) {
-    const previousSnapshot = this._lastDebugSnapshot && typeof this._lastDebugSnapshot === "object" ? { ...this._lastDebugSnapshot } : null;
     const snapshot = this._getDebugCameraSnapshot();
     if (camAttrs && typeof camAttrs === "object") {
       snapshot.backend_flags = this._sanitizeDebugObject({
@@ -1186,73 +1181,7 @@ _pushDebugEntry(entry) {
         online: camAttrs.online,
       });
     }
-    this._updateDebugSnapshotPulseMap(previousSnapshot, snapshot);
-    this._lastDebugSnapshot = snapshot;
     return snapshot;
-  }
-
-  _updateDebugSnapshotPulseMap(previousSnapshot = null, snapshot = null) {
-    if (!snapshot || typeof snapshot !== "object") return;
-    const prev = previousSnapshot && typeof previousSnapshot === "object" ? previousSnapshot : null;
-    const nextMap = { ...(this._debugSnapshotPulseMap || {}) };
-    const now = Date.now();
-    const keys = [
-      "online",
-      "ptz_supported",
-      "webrtc_overlay_active",
-      "speaker_enabled",
-      "talk_active",
-      "stream_mode",
-      "speed",
-      "ptz_duration",
-      "lens_duration",
-      "playback_active",
-    ];
-    keys.forEach((key) => {
-      if (!prev) {
-        if (nextMap[key] && now - Number(nextMap[key] || 0) > 2400) delete nextMap[key];
-        return;
-      }
-      const previous = JSON.stringify(prev[key]);
-      const current = JSON.stringify(snapshot[key]);
-      if (previous !== current) {
-        nextMap[key] = now;
-      } else if (nextMap[key] && now - Number(nextMap[key] || 0) > 2400) {
-        delete nextMap[key];
-      }
-    });
-    this._debugSnapshotPulseMap = nextMap;
-  }
-
-  _getDebugSnapshotPillMeta(snapshot = {}, key = "", fallbackTone = "neutral") {
-    const changedAt = Number(this._debugSnapshotPulseMap?.[key] || 0);
-    const changedRecently = changedAt > 0 && (Date.now() - changedAt) <= 2400;
-    let tone = fallbackTone;
-    const value = snapshot?.[key];
-    if (key === "online") tone = value ? "good" : "warn";
-    else if (key === "ptz_supported") tone = value ? "good" : "neutral";
-    else if (key === "webrtc_overlay_active") tone = value ? "primary" : "neutral";
-    else if (key === "speaker_enabled") tone = value ? "primary" : "neutral";
-    else if (key === "talk_active") tone = value ? "good" : "neutral";
-    else if (key === "playback_active") tone = value ? "primary" : "neutral";
-    return {
-      tone,
-      className: `hik-pill ${tone} hik-debug-snapshot-pill${changedRecently ? " is-live" : ""}`,
-    };
-  }
-
-  _buildDebugSnapshotActivityMeta() {
-    const latestEntry = Array.isArray(this._debugEntries) && this._debugEntries.length ? this._debugEntries[this._debugEntries.length - 1] : null;
-    const latestTime = latestEntry?.time ? Date.parse(latestEntry.time) : 0;
-    const now = Date.now();
-    const age = latestTime ? Math.max(0, now - latestTime) : Number.POSITIVE_INFINITY;
-    const live = Number.isFinite(age) && age <= 4000;
-    if (live) this._debugSnapshotLastActivityAt = latestTime;
-    const activeAge = this._debugSnapshotLastActivityAt ? now - this._debugSnapshotLastActivityAt : Number.POSITIVE_INFINITY;
-    return {
-      label: live ? "Live" : activeAge <= 30000 ? "Recent" : "Idle",
-      className: `hik-pill ${live ? "good" : activeAge <= 30000 ? "primary" : "neutral"} hik-debug-snapshot-pill${live ? " is-live" : ""}`,
-    };
   }
 
   _pushTraceDebug(category = "general", level = "info", event = "event", message = "", details = {}, traceId = "", source = "frontend") {
@@ -1269,10 +1198,11 @@ _pushDebugEntry(entry) {
 
   _sanitizeDebugValue(value) {
     let text = value == null ? "" : String(value);
-    text = text.replace(/(rtsp:\/\/)([^\s@]+)@/gi, "$1<redacted>@");
+    text = text.replace(/((?:rtsps?|https?):\/\/)([^\s@]+)@/gi, "$1<redacted>@");
     text = text.replace(/([?&](?:username|user|password|pass|pwd)=)[^&\s]+/gi, "$1<redacted>");
-    text = text.replace(/(authSig=)[^&\s]+/gi, "$1<redacted>");
-    text = text.replace(/(authorization["']?\s*[:=]\s*["']?)[^\s"']+/gi, "$1<redacted>");
+    text = text.replace(/(\bBearer\s+)[^\s"',]+/gi, "$1<redacted>");
+    text = text.replace(/((?:access_token|token|password|authSig)=)[^&\s]+/gi, "$1<redacted>");
+    text = text.replace(/(authorization["']?\s*[:=]\s*["']?)(?:Bearer\s+|Basic\s+)?[^\s"']+/gi, "$1<redacted>");
     return text;
   }
 
@@ -1333,6 +1263,7 @@ _pushDebugEntry(entry) {
   }
 
   _releaseDebug() {
+    if (!this._isDebugPanelActive()) this._debugAudioStates = null;
     const previous = this._debugSubscription;
     this._debugSubscription = null;
     if (previous?.unsubscribe) this._unsubscribeDebug(previous.unsubscribe);
@@ -1680,17 +1611,34 @@ _bindDebugOverlayInteractions() {
   }
 }
 
-  _pushDebug(category = "general", level = "info", event = "event", message = "", details = {}, source = "frontend") {
+  _trackDebugCameras(cameras) {
+    if (!this._isDebugPanelActive()) {
+      this._debugViewState = null;
+      this._debugCameraCount = null;
+      return;
+    }
+    const previous = this._debugCameraCount;
+    const current = cameras.length;
+    this._debugCameraCount = current;
+    if (previous == null || previous === current) return;
+    // Inventory changes describe the whole card, including when no camera
+    // remains selected. Preserve the transition for inspection after recovery.
+    this._pushDebug("state", current < previous ? "warn" : "info", "camera_count_changed",
+      `Available cameras changed from ${previous} to ${current}`,
+      { previous, current, snapshot:{ available_cameras:current } }, "frontend", "");
+  }
+
+  _pushDebug(category = "general", level = "info", event = "event", message = "", details = {}, source = "frontend", camera = this.selectedCamera?.channel) {
     if (!this._isDebugPanelActive()) return null;
     const entry = {
       idx: ++this._debugSeq,
       time: new Date().toISOString(),
       category: String(category || "general").toLowerCase(),
-      level: String(level || "info").toLowerCase(),
+      level: String(level || "info").toLowerCase().replace(/^warning$/, "warn"),
       source: String(source || "frontend").toLowerCase(),
       event: String(event || "event"),
-      message: String(message || event || "Event"),
-      camera: this.selectedCamera?.channel != null ? String(this.selectedCamera.channel) : "",
+      message: this._sanitizeDebugValue(message || event || "Event"),
+      camera: camera != null ? String(camera) : "",
       details: this._sanitizeDebugObject({
         ...(details || {}),
         snapshot: (details && details.snapshot) ? details.snapshot : this._buildDebugSnapshot(this._lastCameraAttrs || null),
@@ -1713,13 +1661,18 @@ _bindDebugOverlayInteractions() {
         this._queueRender();
       }, { type: "ha_hikvision_bridge/subscribe_debug", entry_id: recorder });
       const registered = unsubscribe => {
-        if (this._debugSubscription === subscription) subscription.unsubscribe = unsubscribe;
+        if (this._debugSubscription === subscription) {
+          subscription.unsubscribe = unsubscribe;
+          subscription.status = "ready";
+          this._queueRender();
+        }
         else if (typeof unsubscribe === "function") return this._unsubscribeDebug(unsubscribe);
       };
       if (typeof registration === "function") registered(registration);
       else await registration.then(registered);
     } catch {
       if (this._debugSubscription !== subscription) return;
+      subscription.status = "failed";
       // Keep this attempt until close or reconnect so a denial cannot cause
       // a subscribe loop on every state update.
       this._pushDebug("backend", "error", "debug_unavailable",
@@ -1733,7 +1686,7 @@ _buildBackendDebugEntries(debugEntries = []) {
   return debugEntries.map((entry, index) => {
     const responseStatus = Number(entry?.response?.status || 0);
     const legacyLevel = responseStatus >= 400 || entry?.ok === false || entry?.reason || entry?.error ? "error" : "info";
-    const cameraId = entry?.camera_id || entry?.camera || this.selectedCamera?.channel || "";
+    const cameraId = entry?.camera_id || entry?.camera || "";
     const classification = String(
       entry?.classification
       || entry?.response?.classification
@@ -1745,16 +1698,17 @@ _buildBackendDebugEntries(debugEntries = []) {
       idx: entry?.id || `backend-${index}-${entry?.requested_time || entry?.search_start || entry?.ts || index}`,
       time: entry?.ts || entry?.time || entry?.requested_time || entry?.search_start || new Date().toISOString(),
       category: String(entry?.category || "backend").toLowerCase(),
-      level: String(entry?.level || legacyLevel).toLowerCase(),
+      level: String(entry?.level || legacyLevel).toLowerCase().replace(/^warning$/, "warn"),
       source: "backend",
       event: entry?.event || "backend_event",
-      message: entry?.message || entry?.reason || entry?.error || `Backend event${responseStatus ? ` HTTP ${responseStatus}` : ""}`,
+      message: this._sanitizeDebugValue(entry?.message || entry?.reason || entry?.error || `Backend event${responseStatus ? ` HTTP ${responseStatus}` : ""}`),
       camera: cameraId ? String(cameraId) : "",
       classification,
       details: this._sanitizeDebugObject({
         entry_id: entry?.entry_id,
         classification,
         context: entry?.context,
+        trace_id: entry?.trace_id || entry?.context?.trace_id,
         track_id: entry?.track_id,
         requested_time: entry?.requested_time,
         search_start: entry?.search_start,
@@ -1772,6 +1726,7 @@ _buildBackendDebugEntries(debugEntries = []) {
 }
 
 _syncBackendDebugEntries(debugEntries = []) {
+  if (!Array.isArray(debugEntries) || !debugEntries.length) return;
   const normalized = this._buildBackendDebugEntries(debugEntries);
   const signature = JSON.stringify(normalized.map((entry) => [entry.idx, entry.time, entry.message, entry.details?.response?.status || "", entry.details?.requested_time || ""]));
   if (signature === this._backendDebugAttributeSignature) return;
@@ -1782,13 +1737,13 @@ _syncBackendDebugEntries(debugEntries = []) {
   [...existingBackend, ...normalized].forEach((entry, index) => {
     mergedBackend.set(this._debugEntryKey(entry, `backend-${index}`), entry);
   });
-  const backendEntries = Array.from(mergedBackend.values()).sort((left, right) => {
+  const merged = [...frontend, ...mergedBackend.values()].sort((left, right) => {
     const leftTime = Date.parse(left?.time || "") || 0;
     const rightTime = Date.parse(right?.time || "") || 0;
     return leftTime - rightTime;
   });
   const maxEntries = Number(this.config?.debug?.max_entries ?? 150) || 150;
-  this._debugEntries = [...frontend, ...backendEntries].slice(-maxEntries);
+  this._debugEntries = merged.slice(-maxEntries);
 }
 
 
@@ -2024,43 +1979,38 @@ _toggleDebugFilter(kind, value) {
   }
 
 
-  _buildDebugCategorySummary() {
-    const categories = ["audio", "playback", "video", "backend", "controls", "ptz", "webrtc", "service", "state", "render"];
-    const entries = this._debugEntries || [];
-    return categories.reduce((acc, category) => {
-      acc[category] = entries.filter((entry) => entry.category === category).length;
-      return acc;
-    }, {});
-  }
-
-  _renderDebugSnapshot(camAttrs = {}) {
-    const snapshot = this._buildDebugSnapshot(camAttrs);
-    const onlineMeta = this._getDebugSnapshotPillMeta(snapshot, "online", "neutral");
-    const ptzMeta = this._getDebugSnapshotPillMeta(snapshot, "ptz_supported", "neutral");
-    const overlayMeta = this._getDebugSnapshotPillMeta(snapshot, "webrtc_overlay_active", "neutral");
-    const speedMeta = this._getDebugSnapshotPillMeta(snapshot, "speed", "neutral");
-    const ptzDurationMeta = this._getDebugSnapshotPillMeta(snapshot, "ptz_duration", "neutral");
-    const lensDurationMeta = this._getDebugSnapshotPillMeta(snapshot, "lens_duration", "neutral");
-    const streamMeta = this._getDebugSnapshotPillMeta(snapshot, "stream_mode", "neutral");
-    const speakerMeta = this._getDebugSnapshotPillMeta(snapshot, "speaker_enabled", "neutral");
-    const talkMeta = this._getDebugSnapshotPillMeta(snapshot, "talk_active", "neutral");
-    const playbackMeta = this._getDebugSnapshotPillMeta(snapshot, "playback_active", "neutral");
-    const activityMeta = this._buildDebugSnapshotActivityMeta();
-    return `
-      <div class="hik-debug-snapshot-grid">
-        <span class="hik-pill neutral hik-debug-snapshot-pill"><ha-icon icon="mdi:cctv"></ha-icon>CH ${this.escapeHtml(snapshot.channel || "-")}</span>
-        <span class="${onlineMeta.className}"><ha-icon icon="mdi:lan-connect"></ha-icon>${snapshot.online ? "Online" : "Offline"}</span>
-        <span class="${ptzMeta.className}"><ha-icon icon="mdi:axis-arrow"></ha-icon>PTZ ${snapshot.ptz_supported ? "Ready" : "Off"}</span>
-        <span class="${overlayMeta.className}"><ha-icon icon="mdi:video-wireless-outline"></ha-icon>Overlay ${this.escapeHtml(String(snapshot.webrtc_overlay_active))}</span>
-        <span class="${streamMeta.className}"><ha-icon icon="mdi:play-network-outline"></ha-icon>${this.escapeHtml(snapshot.stream_mode || "auto")}</span>
-        <span class="${speedMeta.className}"><ha-icon icon="mdi:speedometer"></ha-icon>Speed ${this.escapeHtml(String(snapshot.speed || "-"))}</span>
-        <span class="${ptzDurationMeta.className}"><ha-icon icon="mdi:timer-outline"></ha-icon>PTZ ${this.escapeHtml(String(snapshot.ptz_duration || "-"))}ms</span>
-        <span class="${lensDurationMeta.className}"><ha-icon icon="mdi:camera-control"></ha-icon>Lens ${this.escapeHtml(String(snapshot.lens_duration || "-"))}ms</span>
-        <span class="${playbackMeta.className}"><ha-icon icon="mdi:play-box-multiple-outline"></ha-icon>Playback ${snapshot.playback_active ? "Live" : "Idle"}</span>
-        <span class="${speakerMeta.className}"><ha-icon icon="mdi:volume-high"></ha-icon>Speaker ${snapshot.speaker_enabled ? "On" : "Off"}</span>
-        <span class="${talkMeta.className}"><ha-icon icon="mdi:microphone"></ha-icon>Talk ${snapshot.talk_active ? "Live" : "Idle"}</span>
-        <span class="${activityMeta.className}"><ha-icon icon="mdi:pulse"></ha-icon>Activity ${activityMeta.label}</span>
+  _renderDebugSnapshot(camAttrs, globalRefs) {
+    const snap = this._buildDebugSnapshot(camAttrs);
+    const refs = this.selectedCamera ? this.refsForChannel(this.selectedCamera) : {};
+    const online = this._connectivity(camAttrs, refs.online ? this.getEntity(refs.online) : null);
+    const connection = this.alarmState(globalRefs.alarmStream);
+    const alarms = connection === "on" ? this.getEntity(globalRefs.alarmStream)?.attributes : null;
+    const mode = String(camAttrs.stream_mode || snap.stream_mode || "auto").toLowerCase();
+    const transport = mode === "webrtc" ? "WebRTC" : this._sanitizeDebugValue(mode).toUpperCase();
+    const metric = (icon, label, value, note, tone = "", noteTone = "") => `
+      <div class="hd-metric">
+        <span><ha-icon icon="mdi:${icon}"></ha-icon>${this.escapeHtml(label)}</span>
+        <strong class="${tone}">${this.escapeHtml(value)}</strong>
+        <small class="${noteTone}">${this.escapeHtml(note)}</small>
       </div>`;
+    return `<div class="hd-stats">
+      ${metric("cctv", "Channel " + (snap.channel || "—"), snap.selected_camera || "Unnamed",
+        online == null ? "Connectivity unknown" : snap.online ? "Online" : "Offline", "",
+        online == null ? "hd-warn" : snap.online ? "hd-ok" : "hd-error")}
+      ${metric("play-network-outline", "Video", transport,
+        [snap.playback_active ? "Recording playback" : "Playback idle", camAttrs.stream_id && "Stream " + camAttrs.stream_id].filter(Boolean).join(" · "))}
+      ${metric("axis-arrow", "PTZ", snap.returning_home ? "Returning home" : snap.ptz_supported ? "Ready" : "Unavailable",
+        "Speed " + snap.speed + " · " + snap.ptz_duration + " ms")}
+      ${metric("bell-outline", "Alarm stream", connection === "on" ? "Connected" : connection === "off" ? "Disconnected" : "Unknown",
+        Number.isInteger(alarms?.alarm_messages_received) && Number.isInteger(alarms?.alarm_events_applied)
+          ? `${alarms.alarm_messages_received} received · ${alarms.alarm_events_applied} applied` : "No message counts",
+        connection === "off" ? "hd-warn" : connection === "on" ? "hd-ok" : "")}
+    </div>
+    <details class="hd-extra" data-expandable-key="debug-details" ${this._getPanelOpenState("debug-details", false) ? "open" : ""}>
+      <summary>More details</summary>
+      <div>Speaker ${snap.speaker_enabled ? "on" : "off"} · Lens ${this.escapeHtml(String(snap.lens_duration))} ms · WebRTC PTZ overlay ${snap.webrtc_overlay_active ? "active" : "inactive"} · Card ${this.escapeHtml(snap.card_version)}</div>
+      <div>Bridge events require administrator access and debug logging in the integration options. Close this panel when finished to reduce browser load.</div>
+    </details>`;
   }
 
   _getLatestTraceIdForCategory(category = "") {
@@ -2070,214 +2020,145 @@ _toggleDebugFilter(kind, value) {
   }
 
   _captureDebugViewState() {
-    const feed = this.querySelector(".hik-debug-feed");
-    const terminalBody = this.querySelector(".hik-debug-terminal-body");
-    const viewState = this._debugViewState || {};
-    if (feed) {
-      const maxScroll = Math.max(0, feed.scrollHeight - feed.clientHeight);
-      const scrollTop = Math.max(0, Math.min(feed.scrollTop || 0, maxScroll));
-      viewState.feedScrollTop = scrollTop;
-      viewState.feedAtBottom = maxScroll - scrollTop <= 24;
-    }
-    if (terminalBody) {
-      const maxScroll = Math.max(0, terminalBody.scrollHeight - terminalBody.clientHeight);
-      viewState.terminalBodyScrollTop = Math.max(0, Math.min(terminalBody.scrollTop || 0, maxScroll));
-    }
-    this._debugViewState = viewState;
+    if (!this._isDebugPanelActive() || this._debugFollowLatest) return;
+    const feed = this.querySelector(".hd-feed");
+    if (!feed) return;
+    // Keep the same event under the reader when newer rows arrive above it.
+    const top = feed.getBoundingClientRect().top;
+    const row = Array.from(feed.querySelectorAll(".hd-item")).find(el => el.getBoundingClientRect().bottom > top);
+    this._debugViewState = {
+      key: row?.dataset.key,
+      offset: row ? row.getBoundingClientRect().top - top : 0,
+      scrollTop: feed.scrollTop,
+      selected: feed.querySelector(".hd-detail")?.parentElement.dataset.key,
+      detailTop: feed.querySelector("pre")?.scrollTop || 0,
+    };
   }
 
   _restoreDebugViewState() {
-    const viewState = this._debugViewState || {};
-    window.requestAnimationFrame(() => {
-      const terminalBody = this.querySelector(".hik-debug-terminal-body");
-      if (terminalBody && Number.isFinite(viewState.terminalBodyScrollTop)) {
-        const maxScroll = Math.max(0, terminalBody.scrollHeight - terminalBody.clientHeight);
-        terminalBody.scrollTop = Math.max(0, Math.min(viewState.terminalBodyScrollTop, maxScroll));
-      }
-      const feed = this.querySelector(".hik-debug-feed");
-      if (!feed) return;
-      const maxScroll = Math.max(0, feed.scrollHeight - feed.clientHeight);
-      if (this._debugFollowLatest && viewState.feedAtBottom) {
-        feed.scrollTop = maxScroll;
-      } else if (Number.isFinite(viewState.feedScrollTop)) {
-        feed.scrollTop = Math.max(0, Math.min(viewState.feedScrollTop, maxScroll));
-      }
-    });
+    const feed = this.querySelector(".hd-feed");
+    if (!feed || this._debugFollowLatest) return;
+    const view = this._debugViewState || {};
+    const row = Array.from(feed.querySelectorAll(".hd-item")).find(el => el.dataset.key === view.key);
+    feed.scrollTop = row ? row.getBoundingClientRect().top - feed.getBoundingClientRect().top - view.offset : view.scrollTop || 0;
+    const detail = feed.querySelector("pre");
+    if (detail && view.selected === this._debugSelectedKey) detail.scrollTop = view.detailTop || 0;
   }
 
-  _updateDebugFollowStateFromScroll(feed) {
-    if (!feed) return;
-    const maxScroll = Math.max(0, feed.scrollHeight - feed.clientHeight);
-    const scrollTop = Math.max(0, Math.min(feed.scrollTop || 0, maxScroll));
-    const atBottom = maxScroll - scrollTop <= 24;
-    this._debugViewState = {
-      ...(this._debugViewState || {}),
-      feedScrollTop: scrollTop,
-      feedAtBottom: atBottom,
-    };
-    if (!atBottom && this._debugFollowLatest) {
-      this._debugFollowLatest = false;
-      this.render();
-    } else if (atBottom && !this._debugFollowLatest) {
-      this._debugFollowLatest = true;
-      this.render();
+  _setDebugFollow(follow) {
+    this._debugFollowLatest = follow;
+    const button = this.querySelector("[data-debug-follow-toggle]");
+    if (button) {
+      button.setAttribute("aria-pressed", String(follow));
+      button.textContent = follow ? "Following latest" : "Follow latest";
     }
+    const feed = this.querySelector(".hd-feed");
+    if (follow && feed) feed.scrollTop = 0;
   }
 
-  _renderDebugDashboardBody(camAttrs = {}, options = {}) {
-    if (!this.isDebugEnabled()) return "";
-    const terminalMode = options?.terminal === true;
-    this._lastCameraAttrs = camAttrs || {};
-    this._syncBackendDebugEntries(camAttrs?.playback_debug || []);
+  _debugRowKey(entry) {
+    return entry.source + ":" + this._debugEntryKey(entry);
+  }
+
+  _renderDebugEvent(entry, label) {
+    const key = this._debugRowKey(entry);
+    const selected = key === this._debugSelectedKey;
+    const esc = value => this.escapeHtml(String(value ?? ""));
+    const date = new Date(entry.time);
+    const clock = Number.isFinite(date.getTime()) ? date.toTimeString().slice(0,8) : "—";
+    const level = entry.level === "error" ? "hd-error" : entry.level === "warn" ? "hd-warn" : "";
+    return `<div class="hd-item" data-key="${esc(key)}">
+      <button type="button" class="hd-event" data-debug-select="${esc(key)}" aria-expanded="${selected}">
+        <time title="${esc(entry.time)}">${clock}</time>
+        <strong class="hd-level ${level}">${esc(entry.level)}</strong>
+        <span class="hd-category">${esc(label(entry.category))}</span>
+        <span class="hd-message"><b>${esc(entry.event)}</b>${entry.event !== entry.message ? `<span>${esc(entry.message)}</span>` : ""}</span>
+        <span class="hd-origin">${entry.camera ? "CH " + esc(entry.camera) + " · " : ""}${entry.source === "backend" ? "Bridge" : "Card"}</span>
+        <ha-icon icon="mdi:chevron-${selected ? "up" : "down"}"></ha-icon>
+      </button>
+      ${selected ? `<div class="hd-detail">
+        <div class="hd-tools"><span>${esc(entry.time)}${entry.classification ? " · " + esc(entry.classification) : ""}</span>
+          <button type="button" data-debug-entry-action="copy">Copy event</button>
+          <button type="button" data-debug-entry-action="download">Download event</button>
+        </div>
+        <pre tabindex="0">${esc(JSON.stringify(this._sanitizeDebugObject(entry.details || {}), null, 2))}</pre>
+      </div>` : ""}
+    </div>`;
+  }
+
+  renderDebugDashboard(camAttrs = {}, globalRefs = this.findGlobalEntities()) {
+    if (!this._isDebugPanelActive()) return "";
+    this._lastCameraAttrs = camAttrs;
+    this._syncBackendDebugEntries(camAttrs.playback_debug || []);
     const entries = this._getFilteredDebugEntries();
-    const categorySummary = this._buildDebugCategorySummary();
-    const summary = {
-      total: (this._debugEntries || []).length,
-      error: (this._debugEntries || []).filter((entry) => entry.level === "error").length,
-      warn: (this._debugEntries || []).filter((entry) => entry.level === "warn").length,
-      ...categorySummary,
-    };
-    const categories = ["all", "audio", "playback", "video", "backend", "controls", "ptz", "webrtc", "service", "state", "render"];
-    const levels = ["all", "error", "warn", "info", "debug"];
-    const searchValue = this.escapeHtml(String(this._debugSearchQuery || ""));
-    const visibleEntries = entries.slice(0, terminalMode ? 120 : 80);
-    const entryKey = (entry) => [
-      entry?.time || "",
-      entry?.category || "",
-      entry?.level || "",
-      entry?.event || "",
-      entry?.camera != null ? String(entry.camera) : "",
-      entry?.source || "",
-    ].join("|");
-    const validSelectedKey = visibleEntries.some((entry) => entryKey(entry) === this._debugSelectedKey) ? this._debugSelectedKey : "";
-    const selectedKey = validSelectedKey || (!terminalMode && visibleEntries[0] ? entryKey(visibleEntries[0]) : "");
-    this._debugSelectedKey = selectedKey || "";
-    const selectedEntry = visibleEntries.find((entry) => entryKey(entry) === selectedKey) || null;
-    const selectedDebugText = selectedEntry ? this.formatDebugEntryText(selectedEntry) : "";
-    const selectedDetailsText = selectedEntry?.details ? JSON.stringify(selectedEntry.details, null, 2) : "";
-    const rowClass = (entry) => {
-      const level = String(entry?.level || "info").toLowerCase();
-      if (level === "error") return "is-error";
-      if (level === "warn") return "is-warn";
-      if (level === "debug") return "is-debug";
-      return "is-info";
-    };
-    return `
-      <div class="hik-debug-warning-banner ${terminalMode ? "is-terminal" : ""}">
-        <ha-icon icon="mdi:alert-outline"></ha-icon>
-        <div>
-          <b>Debug mode enabled</b>
-          <span>Verbose diagnostics can reduce browser performance. Disable when not actively troubleshooting.</span>
+    const all = this._debugEntries;
+    // Do not paginate a selected event out of view as newer entries arrive.
+    const selected = this._debugSelectedKey && !this._debugFollowLatest
+      ? entries.findIndex(entry => this._debugRowKey(entry) === this._debugSelectedKey) : -1;
+    const visible = entries.slice(0, Math.max(this._debugLimit || 80, selected + 1));
+    const categories = new Set(["audio","playback","video","backend","controls","ptz","webrtc","service","state","render"]);
+    const counts = {levels:new Map(), categories:new Map()};
+    for (const {category, level} of all) {
+      categories.add(category);
+      counts.categories.set(category, (counts.categories.get(category) || 0) + 1);
+      counts.levels.set(level, (counts.levels.get(level) || 0) + 1);
+    }
+    const label = value => value === "ptz" ? "PTZ" : value === "webrtc" ? "WebRTC" :
+      value === "warn" ? "Warnings" : value === "error" ? "Errors" : value.charAt(0).toUpperCase() + value.slice(1);
+    const filters = (kind, values) => ["all", ...values].map(value => {
+      const count = value === "all" ? all.length : counts[kind].get(value) || 0;
+      const selected = this._debugFilters[kind].includes(value);
+      const tone = count && value === "error" ? "hd-error" : count && value === "warn" ? "hd-warn" : "";
+      return `<button type="button" data-debug-filter="${kind}" data-debug-value="${this.escapeHtml(value)}" aria-pressed="${selected}">
+        ${this.escapeHtml(label(value))}<b class="${tone}">${count}</b></button>`;
+    }).join("");
+    const chosen = this._debugFilters.categories.filter(value => value !== "all");
+    const filtered = chosen.length || !this._debugFilters.levels.includes("all") || this._debugSearchQuery?.trim();
+    const status = this._debugSubscription?.status;
+    const bridge = status === "ready" ? "Bridge subscribed" : status === "failed" ? "Bridge unavailable" :
+      this._debugSubscription ? "Connecting to bridge" : "Card only";
+    const hasTrace = this._getLatestTraceIdForCategory("ptz") || this._getLatestTraceIdForCategory("webrtc");
+    const action = (key, icon, title, enabled = true) => `<button type="button" data-debug-global-action="${key}" ${enabled ? "" : "disabled"}>
+      <ha-icon icon="mdi:${icon}"></ha-icon>${title}</button>`;
+    return `<section class="hd-panel" aria-label="Debug dashboard">
+      <div class="hd-head">
+        <ha-icon icon="mdi:bug-outline"></ha-icon><strong>Debug dashboard</strong>
+        <span class="hd-status ${status === "failed" ? "hd-warn" : status === "ready" ? "hd-ok" : ""}">${bridge}</span>
+        <button type="button" data-debug-global-action="close" aria-label="Close debug dashboard"><ha-icon icon="mdi:close"></ha-icon></button>
+      </div>
+      ${this._renderDebugSnapshot(camAttrs, globalRefs)}
+      <div class="hd-log">
+        <div class="hd-tools">
+          <strong>Event log</strong><span class="hd-count">${visible.length < entries.length ? visible.length + " of " : ""}${entries.length}${filtered ? " matching" : entries.length === 1 ? " event" : " events"}</span>
+          <label class="hd-search"><ha-icon icon="mdi:magnify"></ha-icon>
+            <input type="search" id="hc-debug-search" data-debug-search aria-label="Search debug events" placeholder="Search events or traces" value="${this.escapeHtml(this._debugSearchQuery || "")}">
+          </label>
+          <button type="button" data-debug-follow-toggle aria-pressed="${this._debugFollowLatest}">${this._debugFollowLatest ? "Following latest" : "Follow latest"}</button>
+        </div>
+        <div class="hd-tools hd-filters${chosen.length ? " hd-filtered" : ""}">
+          <div role="group" aria-label="Severity">${filters("levels", ["error","warn","info","debug"])}</div>
+          <button type="button" data-debug-global-action="categories" aria-expanded="${!!this._debugCategoriesOpen}">
+            <ha-icon icon="mdi:filter-variant"></ha-icon>${chosen.length ? this.escapeHtml(chosen.map(label).join(", ")) : "Categories"}
+          </button>
+          ${filtered ? action("reset","filter-remove-outline","Reset filters") : ""}
+        </div>
+        ${this._debugCategoriesOpen ? `<div class="hd-tools hd-categories" role="group" aria-label="Event categories">${filters("categories", categories)}</div>` : ""}
+        <div class="hd-feed" role="region" aria-label="Debug events, newest first" tabindex="0">
+          ${visible.length ? visible.map(entry => this._renderDebugEvent(entry, label)).join("") : `
+            <div class="hd-empty"><ha-icon icon="mdi:${filtered ? "magnify" : "pulse"}"></ha-icon>
+              <strong>${filtered ? "No matching events" : "Waiting for events"}</strong>
+              <span>${filtered ? "Try a different search or reset the filters." : "Use a camera control while this panel is open. New events will appear here first."}</span>
+            </div>`}
+          ${visible.length < entries.length ? action("more", "chevron-down", "Show older events") : ""}
+        </div>
+        <div class="hd-tools hd-footer">
+          ${action("copy-all","content-copy","Copy matches", entries.length)}
+          ${action("download-all","download-outline","Download matches", entries.length)}
+          ${action("copy-last-ptz-trace","timeline-outline","Copy last PTZ trace", hasTrace)}
+          ${action("clear","trash-can-outline","Clear card events", all.some(entry => entry.source !== "backend"))}
         </div>
       </div>
-      <div class="hik-debug-overview ${terminalMode ? "is-terminal" : ""}">
-        <div class="hik-mini-note">Current snapshot</div>
-        ${this._renderDebugSnapshot(camAttrs)}
-        <div class="hik-status-row">
-          <span class="hik-pill neutral"><ha-icon icon="mdi:counter"></ha-icon>Total ${this.escapeHtml(String(summary.total))}</span>
-          <span class="hik-pill ${summary.error ? "warn" : "neutral"}"><ha-icon icon="mdi:alert-circle-outline"></ha-icon>Errors ${this.escapeHtml(String(summary.error))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:alert-outline"></ha-icon>Warn ${this.escapeHtml(String(summary.warn))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:microphone-outline"></ha-icon>Audio ${this.escapeHtml(String(summary.audio))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:play-box-multiple-outline"></ha-icon>Playback ${this.escapeHtml(String(summary.playback))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:video-outline"></ha-icon>Video ${this.escapeHtml(String(summary.video))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:server-network-outline"></ha-icon>Backend ${this.escapeHtml(String(summary.backend))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:gesture-tap-button"></ha-icon>Controls ${this.escapeHtml(String(summary.controls))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:axis-arrow"></ha-icon>PTZ ${this.escapeHtml(String(summary.ptz))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:video-wireless-outline"></ha-icon>WebRTC ${this.escapeHtml(String(summary.webrtc))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:api"></ha-icon>Service ${this.escapeHtml(String(summary.service))}</span>
-          <span class="hik-pill neutral"><ha-icon icon="mdi:state-machine"></ha-icon>State ${this.escapeHtml(String(summary.state))}</span>
-        </div>
-      </div>
-      <div class="hik-debug-console-shell ${terminalMode ? "is-terminal" : ""}">
-        <div class="hik-debug-toolbar ${terminalMode ? "is-terminal" : ""}">
-          <div class="hik-debug-toolbar-head">
-            <label class="hik-debug-search-wrap">
-              <ha-icon icon="mdi:magnify"></ha-icon>
-              <input id="hc-debug-search" aria-label="Search diagnostics" class="hik-debug-search" type="search" placeholder="Search event, message, trace, details" value="${searchValue}" data-debug-search>
-            </label>
-            <div class="hik-debug-actions">
-              <button type="button" class="hik-debug-btn ${this._debugFollowLatest ? "is-active" : ""}" data-debug-follow-toggle="${this._debugFollowLatest ? "on" : "off"}">Follow ${this._debugFollowLatest ? "ON" : "OFF"}</button>
-              <button type="button" class="hik-debug-btn" data-debug-global-action="copy-all">Copy shown</button>
-              <button type="button" class="hik-debug-btn" data-debug-global-action="download-all">Download shown</button>
-              <button type="button" class="hik-debug-btn" data-debug-global-action="copy-last-ptz-trace">Copy last PTZ trace</button>
-              <button type="button" class="hik-debug-btn" data-debug-global-action="clear">Clear frontend</button>
-            </div>
-          </div>
-          <div class="hik-debug-filter-group">
-            ${categories.map((value) => `<button type="button" class="hik-debug-chip ${(this._debugFilters?.categories || ["all"]).includes(value) ? "active" : ""}" data-debug-filter="categories" data-debug-value="${value}">${this.escapeHtml(value)}</button>`).join("")}
-          </div>
-          <div class="hik-debug-filter-group">
-            ${levels.map((value) => `<button type="button" class="hik-debug-chip ${(this._debugFilters?.levels || ["all"]).includes(value) ? "active" : ""}" data-debug-filter="levels" data-debug-value="${value}">${this.escapeHtml(value)}</button>`).join("")}
-          </div>
-        </div>
-        <div class="hik-debug-list-shell ${terminalMode ? "is-terminal" : ""}">
-          <div class="hik-debug-list-head" role="row">
-            <span>Level</span>
-            <span>Time</span>
-            <span>Category</span>
-            <span>Event</span>
-            <span>Message</span>
-            <span>Cam</span>
-          </div>
-          <div class="hik-debug-feed" role="log" aria-live="polite" data-debug-feed="true">
-            ${visibleEntries.length ? visibleEntries.map((entry) => {
-              const key = entryKey(entry);
-              const selected = key === selectedKey;
-              return `
-                <button type="button" class="hik-debug-row ${rowClass(entry)} ${selected ? "selected" : ""}" data-debug-select="${this.escapeHtml(key)}" title="${this.escapeHtml(entry.message || entry.event || "")}">
-                  <span class="hik-debug-cell hik-debug-level-cell"><span class="hik-debug-level-badge ${rowClass(entry)}">${this.escapeHtml(String(entry.level || "info").toUpperCase())}</span></span>
-                  <span class="hik-debug-cell hik-debug-time-cell">${this.escapeHtml((entry.time || "").split("T")[1] || entry.time || "")}</span>
-                  <span class="hik-debug-cell">${this.escapeHtml(entry.category || "general")}</span>
-                  <span class="hik-debug-cell hik-debug-event-cell">${this.escapeHtml(entry.event || "event")}</span>
-                  <span class="hik-debug-cell hik-debug-message-cell">${this.escapeHtml(entry.message || "")}</span>
-                  <span class="hik-debug-cell hik-debug-cam-cell">${entry.camera ? `CH ${this.escapeHtml(String(entry.camera))}` : "-"}</span>
-                </button>`;
-            }).join("") : `<div class="hik-empty-note">No debug events for the current filters.</div>`}
-          </div>
-        </div>
-        ${selectedEntry ? `
-          <div class="hik-debug-detail-pane ${terminalMode ? "is-terminal" : ""}">
-            <div class="hik-debug-detail-head">
-              <div class="hik-debug-detail-title">
-                <div class="hik-debug-detail-kicker">Selected event</div>
-                <div class="hik-debug-detail-name">${this.escapeHtml(selectedEntry.event || "event")}</div>
-              </div>
-              <div class="hik-debug-actions">
-                <button type="button" class="hik-debug-btn" data-debug-entry-action="copy">Copy</button>
-                <button type="button" class="hik-debug-btn" data-debug-entry-action="download">Download</button>
-              </div>
-            </div>
-            <div class="hik-status-row">
-              <span class="hik-pill ${rowClass(selectedEntry) === "is-error" ? "warn" : rowClass(selectedEntry) === "is-warn" ? "primary" : "neutral"}"><ha-icon icon="mdi:flag-outline"></ha-icon>${this.escapeHtml(selectedEntry.level || "info")}</span>
-              <span class="hik-pill neutral"><ha-icon icon="mdi:timeline-clock-outline"></ha-icon>${this.escapeHtml(selectedEntry.time || "")}</span>
-              <span class="hik-pill neutral"><ha-icon icon="mdi:shape-outline"></ha-icon>${this.escapeHtml(selectedEntry.category || "general")}</span>
-              <span class="hik-pill neutral"><ha-icon icon="mdi:source-branch"></ha-icon>${this.escapeHtml(selectedEntry.source || "frontend")}</span>
-              ${selectedEntry.camera ? `<span class="hik-pill neutral"><ha-icon icon="mdi:cctv"></ha-icon>CH ${this.escapeHtml(String(selectedEntry.camera))}</span>` : ""}
-              ${selectedEntry.classification ? `<span class="hik-pill neutral"><ha-icon icon="mdi:shape-plus-outline"></ha-icon>${this.escapeHtml(String(selectedEntry.classification))}</span>` : ""}
-              ${selectedEntry?.details?.trace_id ? `<span class="hik-pill neutral"><ha-icon icon="mdi:timeline-text-outline"></ha-icon>${this.escapeHtml(String(selectedEntry.details.trace_id))}</span>` : ""}
-            </div>
-            ${selectedEntry.classification ? `<div class="hik-debug-classification-note">Endpoint classification: <b>${this.escapeHtml(String(selectedEntry.classification))}</b></div>` : ""}
-            <div class="hik-debug-detail-message">${this.escapeHtml(selectedEntry.message || "")}</div>
-            <textarea class="hik-debug-textarea" readonly>${this.escapeHtml(selectedDebugText)}</textarea>
-            ${selectedEntry?.details ? `
-              <label class="hik-debug-label">Response</label>
-              <pre class="hik-debug-pre">${this.escapeHtml(selectedDetailsText)}</pre>
-            ` : ""}
-          </div>
-        ` : ""}
-      </div>`;
-  }
-
-  renderDebugDashboard(camAttrs = {}) {
-    if (!this.isDebugEnabled() || !this._debugOverlayOpen) return "";
-    return `
-      <div class="hik-panel hik-info-card hik-debug-dashboard">
-        <div class="hik-sub"><ha-icon icon="mdi:bug-outline"></ha-icon>Debug Dashboard</div>
-        <div class="hik-mini-note" style="margin-bottom:12px;">Live diagnostics and trace events</div>
-        <div class="hik-debug-dashboard-body">
-          ${this._renderDebugDashboardBody(camAttrs, { terminal: false })}
-        </div>
-      </div>`;
+    </section>`;
   }
 
   renderDebugOverlay(camAttrs = {}) {
@@ -2299,6 +2180,15 @@ _toggleDebugFilter(kind, value) {
     };
     this._audioDebugLog = [...(this._audioDebugLog || []), entry].slice(-60);
     if (details?.error) this._setAudioDebugStatus({ last_error: String(details.error) });
+    if (!this._isDebugPanelActive()) return;
+    // The media player probes on every render, including renders caused by
+    // filtering this log. Record changes without flooding the shared buffer.
+    if (event === "media_sync_probe" || event === "speaker_sync") {
+      const signature = JSON.stringify([this._selectedKey, this.selectedCamera?.channel, details]);
+      this._debugAudioStates ??= {};
+      if (this._debugAudioStates[event] === signature) return;
+      this._debugAudioStates[event] = signature;
+    }
     const level = this._debugEventLevelFromData(event, details);
     this._pushDebug("audio", level, event, String(event || "Audio event").replace(/_/g, " "), details, "frontend");
   }
@@ -4247,11 +4137,14 @@ _buildAlarmDashboardData(globalRefs = {}, dvr = {}, refs = {}, storageSummary = 
     const reports = `${known} of ${total} alarm states reported for this camera and recorder.`;
     const detail = !inventoryKnown ? "The recorder input list is unavailable." :
       ambiguous ? "Multiple alarms match the same sensor." :
-      !known && !stream.last_event_type ? "Waiting for the first recognized event on this connection." :
-      known < total ? "Unreported states remain unknown." : "Check for duplicate input sensors.";
+      known < total ? "Each alarm needs its own report after reconnecting. No report means the state is unknown." :
+      "Check for duplicate input sensors.";
     explanation = `Stream connected. ${reports} ${detail}`;
   }
-  const countLabel = partial ? (activeCount ? `${activeCount} active · partial coverage` : "Incomplete coverage")
+  const pendingLabel = !connected ? `Stream ${connectionLabel.toLowerCase()}` :
+    !inventoryKnown ? "Input list unknown" : ambiguous ? "Check sensor mapping" :
+    !known ? "Awaiting alarm reports" : known < total ? `${known} of ${total} reported` : "Check input sensors";
+  const countLabel = partial ? (activeCount ? `${activeCount} active · partial coverage` : pendingLabel)
     : activeCount ? `${activeCount} active` : "All clear";
   const lastType = this.formatAlarmLabel(stream.last_event_type);
   const lastChannel = stream.last_event_channel ?? "-";
@@ -4312,7 +4205,7 @@ _buildAlarmDashboardData(globalRefs = {}, dvr = {}, refs = {}, storageSummary = 
     },
   ];
   return {
-    activeCount, partial, countLabel, explanation,
+    activeCount, partial, countLabel, explanation, stream,
     activeCameraEvents,
     alarmSummaryRows,
     alarmMetaRows,
@@ -4321,11 +4214,40 @@ _buildAlarmDashboardData(globalRefs = {}, dvr = {}, refs = {}, storageSummary = 
   };
 }
 
+_renderAlarmMessages(stream) {
+  if (!Number.isInteger(stream.alarm_messages_received)) return "";
+  const rows = Array.isArray(stream.alarm_recent_messages)
+    ? stream.alarm_recent_messages.slice(0, 50).filter(item => item && typeof item === "object") : [];
+  const reasons = {
+    applied: "Applied", unsupported_type: "Unrecognized type", invalid_state: "Missing or invalid state",
+    invalid_input: "Missing or invalid input", unknown_channel: "Channel not found",
+    uncertain_identity: "Camera identity unconfirmed", offline: "Camera offline"
+  };
+  const text = value => this.escapeHtml(String(value ?? "—"));
+  const help = !Array.isArray(stream.alarm_recent_messages)
+    ? "This bridge version provides counters only. Update the bridge to see new messages."
+    : !rows.length ? "Waiting for the recorder to send a notification."
+    : "Newest first, across all channels. Only applied reports update alarm states.";
+  return `<details class="hc-alarm-log" data-expandable-key="alarm-messages" ${this._getPanelOpenState("alarm-messages", false) ? "open" : ""}>
+    <summary>Recent messages${rows.length ? ` · ${rows.length} of ${stream.alarm_messages_received}` : ""}</summary>
+    <p>${help} History resets when the recorder reconnects.</p>
+    ${rows.length ? `<ol class="hc-message-list" aria-label="Recorder notifications">${rows.map(item => {
+      const when = typeof item.received === "string" && item.received ? this.formatDateTimeLocal(item.received) : "";
+      const result = Object.hasOwn(reasons, item.result) ? reasons[item.result] : "Not applied";
+      const target = item.channel == null ? "" : ` · ${String(item.type).toLowerCase() === "io" ? "Input" : "CH"} ${text(item.channel)}`;
+      return `<li><time>${when ? when.replace("T"," ") : "—"}</time>
+        <strong>${text(item.type)}${target}</strong><span>${text(item.state)}</span>
+        <span class="${item.result === "applied" ? "hc-applied" : ""}">${result}</span></li>`;
+    }).join("")}</ol>` : ""}
+  </details>`;
+}
+
 renderAlarmDashboard(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
   const dashboard = this._buildAlarmDashboardData(globalRefs, dvr, refs, storageSummary);
   return `
     <div class="hik-panel hik-info-card hik-alarm-dashboard">
       <div class="hik-sub"><ha-icon icon="mdi:shield-home-outline"></ha-icon>Alarm Dashboard</div>
+      ${this._renderAlarmMessages(dashboard.stream)}
       <div class="hik-alarm-columns">
         <div class="hik-alarm-block">
           <div class="hik-mini-title">Alarm summary</div>
@@ -4374,6 +4296,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
             ${dashboard.activeCount ? `<div class="hc-alert" role="status">
               ${this.escapeHtml(this._activeAlarmNames(dashboard))}</div>` : ""}
             ${dashboard.partial ? `<p class="hc-warning" role="status">${this.escapeHtml(dashboard.explanation)}</p>` : ""}
+            ${this._renderAlarmMessages(dashboard.stream)}
             <div class="hik-alarm-terminal-grid">
             <div class="hik-alarm-terminal-card">
               <div class="hik-alarm-terminal-kicker">summary</div>
@@ -6540,13 +6463,13 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       this._debugOverlayPendingRender = true;
       return;
     }
-    this._captureDebugViewState?.();
     if (!this._hass) return;
     window.clearTimeout(this._meterTimer);
     window.clearTimeout(this._audioFreshnessTimer);
     const focused = this.getRootNode?.()?.activeElement;
     const focusId = this.contains?.(focused) ? focused?.id : "";
     const searchCursor = ["hc-debug-search","hc-find"].includes(focusId) ? focused.selectionStart : null;
+    const messageOffset = this.querySelector(".hc-message-list")?.scrollTop || 0;
     const listOffset = this.querySelector(".hc-options")?.scrollTop || 0;
     const chipOffset = this.querySelector(".hc-cameras")?.scrollLeft || 0;
     const cameras = this.cameras || [];
@@ -6561,6 +6484,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     if (this._micDraft && (this._videoAccessoryPanel !== "audio_console" || this._micDraft.entry !== cam?.entry_id ||
         this.config.show_audio_sentinel === false || this._isMiniCardMode())) this._micDraft = null;
     this._syncSounds(cameras, cam, refs);
+    this._trackDebugCameras(cameras);
     if (!cam) {
       this._renderedView = null;
       window.clearTimeout(this._playbackWatch);
@@ -6575,8 +6499,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       this._pickerQuery = "";
       this._lastStripKey = null;
       const missing = this._unavailableCameras();
-      const message = cameras.length ? "Selected camera unavailable. Choose another camera." :
+      const message = cameras.length ? "Selected camera unavailable. Waiting for it to return, or choose another camera." :
         missing.some(c => c.reason === "Not loaded") ? "Home Assistant has saved cameras that did not load. Check Camera errors in Settings → System → Logs." :
+        this._selectedKey ? "Cameras temporarily unavailable. Waiting for Home Assistant to restore the camera feeds. Check the recorder connection if this continues." :
         missing.length ? "No cameras available. Check the recorder connection." : "Waiting for cameras. Check the integration and camera configuration.";
       this.innerHTML = `<ha-card><div class="hc-empty">
         <style>
@@ -6873,7 +6798,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     ` : "";
 
     const videoAccessoryPanelContent = this._debugOverlayOpen
-      ? this.renderDebugDashboard(camAttrs)
+      ? this.renderDebugDashboard(camAttrs, globalRefs)
       : "";
 
     const opening = `<ha-card class="hc-card" data-theme="${theme}" data-layout="${layout}" data-entity="${this.escapeHtml(entityName)}" style="--hik-accent:${accent};--hik-panel-tint:${panelTint}%;">`;
@@ -7104,6 +7029,15 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hik-alarm-terminal-badge.is-alert { color:#ffd6d6; border-color:rgba(255,107,107,0.34); background:rgba(62,10,10,0.72); }
           .hik-alarm-terminal-badge.is-clear { color:#b8ffca; }
           .hik-alarm-terminal-body { min-height:0; overflow:auto; padding:14px; }
+          .hc-alarm-log { margin:0 0 12px; border:1px solid var(--divider-color); border-radius:12px; }
+          .hc-alarm-log summary { cursor:pointer; padding:13px; font-weight:600; color:var(--primary-color); }
+          .hc-alarm-log p { margin:0 13px 10px; font-size:13px; color:var(--secondary-text-color); }
+          .hc-message-list { margin:0; padding:0; list-style:none; max-height:18rem; overflow:auto; }
+          .hc-message-list li { display:grid; gap:6px 12px; padding:10px 13px; font-size:13px;
+            grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr)); overflow-wrap:anywhere;
+            border-top:1px solid var(--divider-color); }
+          .hc-message-list time { font-variant-numeric:tabular-nums; color:var(--secondary-text-color); }
+          .hc-message-list .hc-applied { color:var(--success-color,#4caf50); }
           .hik-alarm-terminal-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:14px; }
           .hik-alarm-terminal-card { min-width:0; border-radius:14px; padding:12px; background:linear-gradient(180deg, rgba(8,20,14,0.78), rgba(5,14,10,0.68)); border:1px solid rgba(120,255,176,0.12); box-shadow:inset 0 1px 0 rgba(120,255,176,0.04); }
           .hik-alarm-terminal-kicker { margin-bottom:8px; font:700 11px/1.2 "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; letter-spacing:0.14em; text-transform:uppercase; color:#74f7a3; opacity:0.94; }
@@ -7250,24 +7184,13 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hik-debug-terminal-body { min-height:0; overflow:hidden; padding:12px; display:grid; grid-template-rows:auto auto minmax(0, 1fr); gap:12px; background:rgba(5,8,12,0.22); }
           .hik-debug-resize-handle { position:absolute; right:0; bottom:0; width:46px; height:46px; border:none; background:transparent; cursor:nwse-resize; pointer-events:auto; touch-action:none; z-index:2; }
           .hik-debug-resize-handle::before { content:""; position:absolute; right:10px; bottom:10px; width:18px; height:18px; border-right:2px solid rgba(135,247,185,0.68); border-bottom:2px solid rgba(135,247,185,0.68); opacity:0.9; }
-          .hik-debug-warning-banner.is-terminal { background:rgba(80,180,120,0.06); border-color:rgba(120,255,178,0.12); }
-          .hik-debug-overview.is-terminal { background:rgba(10,14,20,0.72); border:1px solid rgba(120,255,178,0.08); border-radius:14px; padding:12px; min-height:0; overflow:auto; }
-          .hik-debug-console-shell.is-terminal { background:rgba(6,10,14,0.74); border:1px solid rgba(120,255,178,0.1); box-shadow:none; min-height:0; display:grid; grid-template-rows:auto minmax(0, 1fr) auto; }
-          .hik-debug-toolbar.is-terminal { background:rgba(12,18,24,0.88); border-bottom:1px solid rgba(120,255,178,0.1); }
-          .hik-debug-list-shell.is-terminal { min-height:0; max-height:none; display:grid; grid-template-rows:auto minmax(0, 1fr); }
-          .hik-debug-detail-pane.is-terminal { background:rgba(9,13,18,0.86); border-color:rgba(120,255,178,0.1); max-height:min(34vh, 280px); overflow:auto; }
-          .hik-debug-list-shell.is-terminal .hik-debug-feed { max-height:none; }
           .hik-video-volume-rail ha-icon { --mdc-icon-size:16px; color:var(--hik-accent); }
           .hik-video-volume-rail input { width:110px; }          .hik-video-volume-rail.compact input { width:86px; }
-          .hik-debug-warning-banner { margin:12px 12px 0; padding:12px 14px; display:grid; grid-template-columns:auto 1fr; gap:10px; align-items:start; border-radius:14px; border:1px solid rgba(245,166,35,0.32); background:rgba(245,166,35,0.10); color:var(--primary-text-color); }
           .hik-capability-banner { margin:10px 0 0; display:grid; gap:8px; }
           .hik-capability-banner-item { padding:10px 12px; display:grid; grid-template-columns:auto 1fr; gap:10px; align-items:start; border-radius:14px; border:1px solid rgba(245,166,35,0.24); background:rgba(245,166,35,0.08); color:var(--primary-text-color); backdrop-filter: blur(10px); }
           .hik-capability-banner-item ha-icon { --mdc-icon-size:18px; color:#f5a623; margin-top:1px; }
           .hik-capability-banner-item b { display:block; font-size:12px; margin-bottom:2px; }
           .hik-capability-banner-item span { display:block; font-size:12px; opacity:0.88; line-height:1.4; }
-          .hik-debug-warning-banner ha-icon { --mdc-icon-size:18px; color:#f5a623; margin-top:1px; }
-          .hik-debug-warning-banner b { display:block; font-size:12px; margin-bottom:2px; }
-          .hik-debug-warning-banner span { display:block; font-size:12px; opacity:0.85; line-height:1.4; }
           .hik-video-block video, .hik-video-block img, .hik-video-block iframe { width:100%; height:100%; object-fit:contain; background:#000; }
           .hik-controls-block { border-top:1px solid color-mix(in srgb, var(--hik-accent) 10%, var(--divider-color)); padding-top:14px; }
           .hik-overlay-toggle { position:absolute; left:50%; bottom:14px; transform:translateX(-50%); z-index:3; }
@@ -7327,85 +7250,14 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
   50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--hik-accent) 14%, transparent); }
 }
 
-          .hik-debug-overview { display:grid; gap:12px; }
-          .hik-debug-console-shell { margin-top:14px; border:1px solid rgba(255,255,255,0.08); border-radius:18px; background: color-mix(in srgb, var(--secondary-background-color) 88%, rgba(0,0,0,0.18)); overflow:hidden; }
-          .hik-debug-dashboard { border:1px solid color-mix(in srgb, var(--hik-accent) 12%, var(--divider-color)); border-radius:24px; background:linear-gradient(180deg, color-mix(in srgb, var(--card-background-color) 95%, var(--hik-accent) 5%), color-mix(in srgb, var(--card-background-color) 90%, var(--hik-accent) 10%)); box-shadow: inset 0 1px 0 rgba(255,255,255,0.04), 0 20px 36px rgba(0,0,0,0.22); overflow:hidden; }
-          .hik-debug-dashboard details { display:grid; gap:0; }
           .hik-debug-summary { cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px 18px 12px; background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(0,0,0,0.08)); }
           .hik-debug-summary::-webkit-details-marker { display:none; }
-          .hik-debug-warning-banner { margin:0 14px 12px; padding:12px 14px; display:grid; grid-template-columns:auto 1fr; gap:10px; align-items:start; border-radius:16px; border:1px solid rgba(245,166,35,0.28); background:linear-gradient(180deg, rgba(245,166,35,0.12), rgba(245,166,35,0.08)); box-shadow: inset 0 1px 0 rgba(255,255,255,0.04); color:var(--primary-text-color); }
-          .hik-capability-banner { margin:10px 0 0; display:grid; gap:8px; }
-          .hik-capability-banner-item { padding:10px 12px; display:grid; grid-template-columns:auto 1fr; gap:10px; align-items:start; border-radius:16px; border:1px solid rgba(245,166,35,0.24); background:linear-gradient(180deg, rgba(245,166,35,0.12), rgba(245,166,35,0.07)); box-shadow: inset 0 1px 0 rgba(255,255,255,0.04); color:var(--primary-text-color); }
-          .hik-capability-banner-item ha-icon { --mdc-icon-size:18px; color:#f5a623; margin-top:1px; }
-          .hik-capability-banner-item b { display:block; font-size:12px; margin-bottom:2px; }
-          .hik-capability-banner-item span { display:block; font-size:12px; opacity:0.88; line-height:1.4; }
-          .hik-debug-warning-banner ha-icon { --mdc-icon-size:18px; color:#f5a623; margin-top:1px; }
-          .hik-debug-warning-banner b { display:block; font-size:12px; margin-bottom:2px; }
-          .hik-debug-warning-banner span { display:block; font-size:12px; opacity:0.85; line-height:1.4; }
-          .hik-debug-overview { padding:0 14px 14px; display:grid; gap:12px; }
-          .hik-debug-snapshot-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:10px; }
-          .hik-debug-snapshot-pill { position:relative; overflow:hidden; transition:transform 180ms ease, box-shadow 180ms ease, filter 180ms ease, border-color 180ms ease; }
-          .hik-debug-snapshot-pill.is-live { transform:translateY(-1px); box-shadow:0 0 0 1px rgba(255,255,255,0.06), 0 0 0 3px color-mix(in srgb, var(--hik-accent) 18%, transparent), 0 10px 22px rgba(0,0,0,0.18); filter:saturate(1.18) brightness(1.04); animation:hik-debug-pill-pulse 1.1s ease-out 0s 2; }
-          .hik-debug-snapshot-pill.is-live::after { content:""; position:absolute; inset:0; background:linear-gradient(120deg, transparent 0%, rgba(255,255,255,0.18) 48%, transparent 100%); transform:translateX(-120%); animation:hik-debug-pill-sheen 1.1s ease-out 0s 2; pointer-events:none; }
-          @keyframes hik-debug-pill-pulse { 0% { transform:translateY(0) scale(1); box-shadow:0 0 0 0 color-mix(in srgb, var(--hik-accent) 0%, transparent); } 35% { transform:translateY(-1px) scale(1.012); box-shadow:0 0 0 4px color-mix(in srgb, var(--hik-accent) 22%, transparent); } 100% { transform:translateY(-1px) scale(1); box-shadow:0 0 0 0 color-mix(in srgb, var(--hik-accent) 0%, transparent); } }
-          @keyframes hik-debug-pill-sheen { 0% { transform:translateX(-120%); opacity:0; } 25% { opacity:1; } 100% { transform:translateX(120%); opacity:0; } }
-          .hik-debug-overview .hik-pill { min-height:32px; padding:0 12px; border-radius:999px; background:rgba(12,16,22,0.28); border:1px solid rgba(255,255,255,0.08); backdrop-filter:blur(10px); box-shadow:0 8px 22px rgba(0,0,0,0.18); }
-          .hik-debug-console-shell { margin:0 14px 14px; border-radius:20px; border:1px solid rgba(255,255,255,0.08); background:linear-gradient(180deg, rgba(255,255,255,0.03), rgba(0,0,0,0.10)); box-shadow: inset 0 1px 0 rgba(255,255,255,0.03); overflow:hidden; }
-          .hik-debug-dashboard-body { display:grid; gap:0; }
-          .hik-debug-toolbar { position:sticky; top:0; z-index:2; display:grid; gap:10px; padding:14px; margin:0; border-bottom:1px solid rgba(255,255,255,0.06); background:linear-gradient(180deg, rgba(12,16,22,0.72), rgba(12,16,22,0.52)); backdrop-filter:blur(14px) saturate(1.08); }
-          .hik-debug-toolbar-head { display:flex; gap:10px; justify-content:space-between; align-items:center; flex-wrap:wrap; }
-          .hik-debug-search-wrap { display:flex; align-items:center; gap:8px; min-width:260px; flex:1 1 320px; padding:0 14px; min-height:42px; border-radius:14px; border:1px solid rgba(255,255,255,0.10); background:rgba(10,14,20,0.36); backdrop-filter:blur(12px); box-shadow: inset 0 1px 0 rgba(255,255,255,0.04); }
-          .hik-debug-search-wrap ha-icon { --mdc-icon-size:18px; opacity:0.72; color:var(--hik-accent); }
-          .hik-debug-search { width:100%; border:0; outline:none; background:transparent; color:inherit; font-size:13px; }
-          .hik-debug-list-shell { border-top:1px solid rgba(255,255,255,0.06); background:rgba(0,0,0,0.06); }
-          .hik-debug-list-head { display:grid; grid-template-columns: 108px 110px 110px 1.2fr 2fr 84px; gap:10px; padding:12px 14px; font-size:11px; text-transform:uppercase; letter-spacing:0.08em; opacity:0.7; border-bottom:1px solid rgba(255,255,255,0.06); background:linear-gradient(180deg, rgba(255,255,255,0.03), rgba(0,0,0,0.02)); position:sticky; top:0; z-index:1; backdrop-filter:blur(8px); }
-          .hik-debug-feed { max-height:460px; min-height:0; overflow:auto; display:grid; gap:0; overscroll-behavior:contain; }
-          .hik-debug-row { appearance:none; border:0; width:100%; margin:0; padding:11px 14px; display:grid; grid-template-columns: 108px 110px 110px 1.2fr 2fr 84px; gap:10px; text-align:left; color:inherit; background:linear-gradient(180deg, rgba(255,255,255,0.018), rgba(255,255,255,0.01)); border-bottom:1px solid rgba(255,255,255,0.05); cursor:pointer; transition:background 140ms ease, box-shadow 140ms ease, border-color 140ms ease, transform 140ms ease; }
-          .hik-debug-row:hover { background:rgba(255,255,255,0.05); box-shadow: inset 0 1px 0 rgba(255,255,255,0.03); }
-          .hik-debug-row.selected { background:linear-gradient(180deg, rgba(255,255,255,0.06), rgba(255,255,255,0.035)); box-shadow: inset 3px 0 0 color-mix(in srgb, var(--hik-accent) 72%, #ffffff 8%), 0 0 0 1px rgba(255,255,255,0.04); }
-          .hik-debug-row.is-error { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--error-color) 60%, transparent); background:linear-gradient(180deg, rgba(255,70,70,0.05), rgba(255,255,255,0.01)); }
-          .hik-debug-row.is-warn { box-shadow: inset 2px 0 0 rgba(245, 166, 35, 0.7); background:linear-gradient(180deg, rgba(245,166,35,0.05), rgba(255,255,255,0.01)); }
-          .hik-debug-row.is-info { box-shadow: inset 2px 0 0 rgba(90, 169, 255, 0.55); }
-          .hik-debug-row.is-debug { box-shadow: inset 2px 0 0 rgba(255,255,255,0.12); }
-          .hik-debug-cell { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
-          .hik-debug-event-cell { font-weight:700; }
-          .hik-debug-message-cell { opacity:0.86; }
-          .hik-debug-time-cell, .hik-debug-cam-cell { opacity:0.72; font-variant-numeric: tabular-nums; }
-          .hik-debug-level-badge { display:inline-flex; align-items:center; justify-content:center; min-width:68px; padding:4px 8px; border-radius:999px; font-size:10px; letter-spacing:0.06em; font-weight:700; border:1px solid rgba(255,255,255,0.10); background:rgba(255,255,255,0.06); backdrop-filter:blur(8px); box-shadow:0 8px 20px rgba(0,0,0,0.14); }
-          .hik-debug-level-badge.is-error { background:color-mix(in srgb, var(--error-color) 18%, rgba(10,14,20,0.26)); border-color:color-mix(in srgb, var(--error-color) 45%, transparent); }
-          .hik-debug-level-badge.is-warn { background:rgba(245, 166, 35, 0.16); border-color:rgba(245, 166, 35, 0.28); }
-          .hik-debug-level-badge.is-info { background:rgba(90, 169, 255, 0.14); border-color:rgba(90, 169, 255, 0.24); }
-          .hik-debug-level-badge.is-debug { background:rgba(255,255,255,0.05); border-color:rgba(255,255,255,0.10); }
-          .hik-debug-detail-pane { display:grid; gap:12px; padding:16px 14px 14px; border-top:1px solid rgba(255,255,255,0.06); background:linear-gradient(180deg, rgba(255,255,255,0.03), rgba(0,0,0,0.12)); }
-          .hik-debug-detail-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; }
-          .hik-debug-detail-title { display:grid; gap:4px; }
-          .hik-debug-detail-kicker { font-size:11px; text-transform:uppercase; letter-spacing:0.08em; opacity:0.62; }
-          .hik-debug-detail-name { font-size:15px; font-weight:700; }
-          .hik-debug-classification-note { margin:8px 0 0; padding:10px 12px; border-radius:14px; border:1px solid rgba(255,255,255,0.08); background:rgba(255,255,255,0.03); font-size:12px; line-height:1.45; color:rgba(255,255,255,0.88); }
-          .hik-debug-detail-message { font-size:13px; line-height:1.45; opacity:0.9; padding:10px 12px; border-radius:14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.06); }
-          .hik-debug-nested-details > summary { cursor:pointer; font-size:12px; opacity:0.9; }
-          .hik-debug-pre { margin:8px 0 0; max-height:220px; overflow:auto; white-space:pre-wrap; word-break:break-word; font-size:11px; line-height:1.38; padding:12px; border-radius:14px; background:rgba(10,14,20,0.40); border:1px solid rgba(255,255,255,0.08); box-shadow: inset 0 1px 0 rgba(255,255,255,0.04); }
           .hik-debug-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:0; }
           .hik-debug-btn { border:1px solid rgba(255,255,255,0.12); background:rgba(10,14,20,0.34); color:inherit; border-radius:12px; padding:7px 12px; font-size:12px; cursor:pointer; backdrop-filter:blur(10px); box-shadow:0 8px 20px rgba(0,0,0,0.16); transition:transform 120ms ease, background 150ms ease, border-color 150ms ease; }
           .hik-debug-btn:hover { background:rgba(14,20,28,0.44); transform:translateY(-1px); }
           .hik-debug-btn.is-active { background:rgba(245,166,35,0.14); border-color:rgba(245,166,35,0.28); }
           .hik-debug-new-badge { display:inline-flex; align-items:center; min-height:32px; padding:0 11px; border-radius:999px; background:rgba(245,166,35,0.14); border:1px solid rgba(245,166,35,0.28); font-size:12px; backdrop-filter:blur(10px); }
           .hik-debug-textarea { width:100%; min-height:120px; max-height:200px; margin-top:0; padding:12px; border-radius:14px; border:1px solid rgba(255,255,255,0.10); background:rgba(10,14,20,0.42); color:inherit; font-size:11px; line-height:1.38; font-family:monospace; resize:vertical; box-sizing:border-box; white-space:pre; box-shadow: inset 0 1px 0 rgba(255,255,255,0.04); }
-          .hik-debug-filter-group { display:flex; gap:8px; flex-wrap:wrap; }
-          .hik-debug-chip { border:1px solid rgba(255,255,255,0.12); background:rgba(10,14,20,0.28); color:inherit; border-radius:999px; padding:6px 10px; font-size:12px; cursor:pointer; text-transform:capitalize; backdrop-filter:blur(8px); transition:background 150ms ease, border-color 150ms ease, transform 120ms ease; }
-          .hik-debug-chip:hover { transform:translateY(-1px); background:rgba(14,20,28,0.38); }
-          .hik-debug-chip.active { background:rgba(255,255,255,0.12); border-color:rgba(255,255,255,0.20); }
-          .hik-debug-btn.is-active { background:rgba(255,255,255,0.14); border-color:rgba(255,255,255,0.22); }
-          @media (max-width: 980px) {
-            .hik-debug-list-head, .hik-debug-row { grid-template-columns: 92px 92px 96px 1.15fr 1.6fr 72px; gap:8px; }
-          }
-          @media (max-width: 780px) {
-            .hik-debug-list-head { display:none; }
-            .hik-debug-feed { max-height:420px; }
-            .hik-debug-row { grid-template-columns: 86px 92px 1fr 62px; grid-auto-rows:auto; }
-            .hik-debug-row .hik-debug-cell:nth-child(3) { display:none; }
-            .hik-debug-row .hik-debug-cell:nth-child(5) { grid-column: 1 / span 4; white-space:nowrap; }
-          }
           .hik-rec-dot { width:9px; height:9px; border-radius:50%; background:#fff; box-shadow:0 0 0 0 rgba(255,255,255,0.65); animation: hikRecDot 1.4s ease-in-out infinite; }
           @keyframes hikPulseRecording { 0% { background-position: 0% 50%; filter: brightness(0.92); } 50% { background-position: 100% 50%; filter: brightness(1.08); } 100% { background-position: 0% 50%; filter: brightness(0.92); } }
           @keyframes hikRecDot { 0% { transform: scale(0.9); box-shadow:0 0 0 0 rgba(255,255,255,0.65); } 70% { transform: scale(1.08); box-shadow:0 0 0 8px rgba(255,255,255,0); } 100% { transform: scale(0.9); box-shadow:0 0 0 0 rgba(255,255,255,0); } }
@@ -7530,7 +7382,110 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-shell .hik-grid-view + .hc-media { top:7px; right:8px; bottom:auto; }
           .hc-shell .hik-video-block.is-mini { --primary-text-color:white; }
           .hc-shell .hik-video-accessory-wrap { position:relative; margin:0; }
-          .hc-shell .hik-debug-dashboard :is(input,button) { min-height:44px; }
+          /* Debug dashboard. All breakpoints follow the panel width inside Lovelace. */
+          .hd-panel {
+            container:diagnostics / inline-size;
+            --hd-tint:color-mix(in srgb,var(--hik-accent) 12%,var(--hc-bg));
+            --hd-edge:color-mix(in srgb,var(--hik-accent) 65%,var(--hc-line));
+            background:var(--hc-bg); color:var(--hc-ink); border:1px solid var(--hc-line); border-radius:16px;
+            font-variant-numeric:tabular-nums; padding:clamp(10px,1.4cqi,20px);
+          }
+          .hd-panel :where(small,time,.hd-extra,.hd-count,.hd-origin,.hd-empty span,.hd-detail span) {
+            font-size:13px; color:var(--hc-muted);
+          }
+          .hd-head,.hd-tools,.hd-filters [role=group],.hd-search,.hd-panel button,.hd-metric>span {
+            display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+          }
+          .hd-panel ha-icon { --mdc-icon-size:18px; flex:none; }
+          .hd-head { margin-bottom:14px; }
+          .hd-head>strong { font-size:18px; letter-spacing:-.3px; }
+          .hd-head>ha-icon,.hd-empty>ha-icon { color:var(--hik-accent); --mdc-icon-size:23px; }
+          .hd-status { font-size:13px; margin-left:auto; color:var(--hc-muted); }
+          .hd-status::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:currentColor; margin:0 7px 1px 0; }
+          .hd-panel button {
+            font:inherit; font-size:13px; font-weight:550; color:inherit; background:transparent; border:1px solid transparent;
+            border-radius:9px; padding:6px 10px; min-height:40px; cursor:pointer; justify-content:center;
+            white-space:normal; overflow-wrap:anywhere; gap:6px; max-width:100%;
+          }
+          .hd-panel button:disabled { opacity:.52; cursor:default; }
+          .hd-panel button:not(:disabled):hover { background:var(--hc-layer); border-color:var(--hc-line); }
+          .hd-panel button:is([aria-pressed=true],[aria-expanded=true]):not(.hd-event) { background:var(--hd-tint); border-color:var(--hd-edge); }
+          .hd-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; border:1px solid var(--hc-line);
+            border-radius:12px; background:var(--hc-line); overflow:hidden; }
+          .hd-metric { background:color-mix(in srgb,var(--hik-accent) 4%,var(--hc-bg)); display:grid; align-content:start; gap:3px; padding:12px 15px; }
+          .hd-metric>span { color:var(--hc-muted); font-size:12px; text-transform:uppercase; letter-spacing:.06em; font-weight:600; }
+          .hd-metric strong { font-size:16px; margin-top:3px; }
+          .hd-metric>span ha-icon { color:var(--hik-accent); }
+          .hd-panel .hd-warn { color:var(--hc-warning); }
+          .hd-panel .hd-error { color:var(--hc-red); }
+          .hd-panel .hd-ok { color:var(--hc-ok); }
+          .hd-panel .hd-metric small:is(.hd-ok,.hd-error,.hd-warn) { font-weight:600; }
+          .hd-extra { margin:2px 0; }
+          .hd-extra summary { cursor:pointer; padding:10px 2px; width:fit-content; }
+          .hd-extra div { padding:0 2px 9px; }
+          .hd-log { border:1px solid var(--hc-line); border-radius:12px; }
+          .hd-tools { padding:12px; }
+          .hd-tools strong { font-size:16px; }
+          .hd-count { margin-right:auto; }
+          .hd-search { flex:1 1 240px; max-width:520px; margin-left:12px; flex-wrap:nowrap; border-radius:10px;
+            border:1px solid var(--hc-line); background:var(--hc-layer); padding:0 10px; color:var(--hc-muted); }
+          .hd-search:focus-within { border-color:var(--hik-accent); box-shadow:0 0 0 2px var(--hd-edge); }
+          .hc-shell .hd-search input { background:none; border:0; flex:1; color:var(--hc-ink); height:40px; padding:0; }
+          .hc-shell .hd-search input:focus-visible { outline:none; }
+          .hd-search input::placeholder { color:var(--hc-muted); opacity:1; }
+          .hd-panel [data-debug-follow-toggle],.hd-panel [data-debug-global-action=categories] { border-color:var(--hc-line); }
+          .hd-filters,.hd-categories { padding-top:0; gap:6px; }
+          .hd-filters [role=group] { gap:4px; }
+          .hd-tools button b { padding:1px 6px; background:color-mix(in srgb,var(--hc-ink) 8%,transparent); border-radius:6px; font-weight:600; }
+          .hd-feed { max-height:min(52vh,490px); min-height:140px; overflow:auto; overflow-anchor:none; border-block:1px solid var(--hc-line); }
+          .hd-empty { display:grid; justify-items:center; text-align:center; gap:6px; padding:25px 12px; background:var(--hc-layer); }
+          .hd-empty strong { font-size:15px; }
+          .hd-empty span { max-width:55ch; }
+          .hd-item+.hd-item { border-top:1px solid var(--hc-line); }
+          .hd-panel .hd-event { width:100%; min-height:48px; padding:10px 12px; display:grid; border-radius:0; text-align:left;
+            grid-template-columns:72px 60px 90px minmax(0,1fr) 112px 20px; gap:10px; }
+          .hd-panel .hd-event[aria-expanded=true] { background:var(--hd-tint); box-shadow:inset 3px 0 var(--hik-accent); }
+          .hd-panel .hd-event:focus-visible { outline-offset:-3px; }
+          .hd-level { font-size:11px; text-transform:uppercase; letter-spacing:.05em; }
+          .hd-origin { text-align:right; }
+          .hd-message { display:flex; gap:3px 12px; flex-wrap:wrap; }
+          .hd-message span { font-weight:400; }
+          .hd-detail { padding:0 12px 12px; }
+          .hd-detail .hd-tools { padding:4px 0; }
+          .hd-detail span { margin-right:auto; }
+          .hd-detail pre { white-space:pre-wrap; overflow:auto; max-height:230px; margin:0; padding:12px; border-radius:8px; background:var(--hc-layer); font:12px/1.55 ui-monospace,monospace; }
+          .hd-footer { padding:6px 8px; gap:4px; }
+          .hd-footer [data-debug-global-action=clear] { margin-left:auto; }
+          .hd-feed [data-debug-global-action=more] { margin:4px auto; }
+          @container diagnostics (max-width:760px) {
+            .hd-stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
+            .hd-panel .hd-event { grid-template-columns:auto auto 1fr auto 18px; gap:6px 9px; }
+            .hd-message { grid-row:2; grid-column:1 / -1; }
+            .hd-search { order:1; max-width:none; margin:0; flex-basis:100%; }
+            .hd-footer { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+            .hd-footer [data-debug-global-action=clear] { margin:0; }
+            .hd-tools button { min-height:44px; }
+          }
+          @container diagnostics (max-width:510px) {
+            .hd-head { gap:4px 8px; margin-bottom:10px; }
+            .hd-head button { margin-left:auto; }
+            .hd-status { order:1; width:100%; }
+            .hd-metric { padding:10px; }
+            .hd-metric strong { font-size:14px; }
+            .hd-metric small,.hd-metric>span { font-size:12px; letter-spacing:0; }
+            .hd-tools,.hd-panel .hd-event { padding:8px; }
+            .hd-tools button { padding:6px; }
+            .hd-filters,.hd-categories { padding-top:0; }
+            .hd-filters { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; }
+            .hd-filters [role=group] { display:contents; }
+            .hd-filters [data-debug-global-action] { font-size:12px; padding:3px; }
+            .hd-filters [data-debug-global-action=categories] ha-icon { display:none; }
+            .hd-filtered [data-debug-global-action=categories],.hd-filters [data-debug-global-action=reset] { grid-column:1 / -1; }
+            .hd-filters [role=group] button { gap:4px; font-size:12px; padding:3px; }
+            .hd-panel .hd-event { grid-template-columns:auto auto 1fr 18px; }
+            .hd-origin { grid-column:1 / -1; grid-row:3; text-align:left; }
+            .hd-footer button { flex-wrap:nowrap; text-align:left; font-size:12px; justify-content:flex-start; }
+          }
           .hc-shell .hik-video-block.is-mini:focus-within :is(.hik-video-media-overlay,.hik-video-ptz-overlay) { opacity:1; }
           /* The mini pad has an explicit switch. Invisible controls must never intercept taps. */
           .hc-shell .is-mini .hik-video-ptz-overlay[hidden] { display:none !important; }
@@ -7927,6 +7882,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const unchanged = fromHass && this._renderedView?.key === viewKey &&
       this._renderedView.opening === opening && this._renderedView.content === content;
     if (!unchanged) {
+      this._captureDebugViewState();
       this._updateView(opening, stylesheet, content);
       this._renderedView = { key: viewKey, opening, content };
       this._makePanelsExpandable();
@@ -7947,6 +7903,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     }
     this._bindMiniOverlayInteractions();
 
+    const messageList = this.querySelector(".hc-message-list");
+    if (messageList && messageOffset) messageList.scrollTop = messageOffset;
     this._bindCameraPicker(listOffset);
     const strip = this.querySelector(".hc-cameras");
     if (strip) {
@@ -8354,69 +8312,66 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         this._setPanelOpenState(details.getAttribute("data-expandable-key"), details.open === true);
       });
     });
-    this.querySelectorAll("[data-debug-filter]").forEach((btn) => {
-      btn.addEventListener("pointerdown", (ev) => {
-        ev.stopPropagation();
-      });
-      btn.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const target = ev.currentTarget;
-        this._toggleDebugFilter(target?.getAttribute("data-debug-filter"), target?.getAttribute("data-debug-value"));
-      });
-    });
-    this.querySelector("[data-debug-search]")?.addEventListener("input", (ev) => {
-      this._debugSearchQuery = ev.currentTarget?.value || "";
+    this.querySelector(".hd-panel")?.addEventListener("click", ev => {
+      const button = ev.target.closest("button");
+      if (!button) return;
+      ev.stopPropagation();
+      const data = button.dataset;
+      if (data.debugFilter) {
+        this._debugLimit = 80;
+        this._toggleDebugFilter(data.debugFilter, data.debugValue);
+        return;
+      }
+      if (data.debugSelect) {
+        this._debugSelectedKey = this._debugSelectedKey === data.debugSelect ? "" : data.debugSelect;
+        if (this._debugSelectedKey) this._setDebugFollow(false);
+        this.render();
+        return;
+      }
+      if (data.debugEntryAction) {
+        const key = button.closest(".hd-item").dataset.key;
+        const entry = this._debugEntries.find(item => this._debugRowKey(item) === key);
+        if (!entry) return;
+        const text = this.formatDebugEntryText(entry);
+        if (data.debugEntryAction === "copy") this.copyDebugText(text);
+        else this.downloadDebugText(text, "hikvision-debug-entry");
+        return;
+      }
+      if (button.hasAttribute("data-debug-follow-toggle")) {
+        this._setDebugFollow(!this._debugFollowLatest);
+        return;
+      }
+      const action = data.debugGlobalAction;
+      if (action === "close") return this._toggleVideoAccessoryPanel("debug");
+      if (action === "copy-all" || action === "download-all") {
+        const text = this._getFilteredDebugEntries().map(entry => this.formatDebugEntryText(entry)).join("\n\n");
+        if (action === "copy-all") this.copyDebugText(text);
+        else this.downloadDebugText(text, "hikvision-debug-dashboard");
+        return;
+      }
+      if (action === "copy-last-ptz-trace") {
+        const trace = this._findDebugTraceEntries(this._getLatestTraceIdForCategory("ptz") || this._getLatestTraceIdForCategory("webrtc"));
+        this.copyDebugText(trace.map(entry => this.formatDebugEntryText(entry)).join("\n\n"));
+        return;
+      }
+      if (action === "clear") this._debugEntries = this._debugEntries.filter(entry => entry.source === "backend");
+      if (action === "categories") this._debugCategoriesOpen = !this._debugCategoriesOpen;
+      if (action === "reset") {
+        this._debugFilters = { categories:["all"], levels:["all"] };
+        this._debugSearchQuery = "";
+        this._debugLimit = 80;
+      }
+      if (action === "more") this._debugLimit = this.querySelectorAll(".hd-item").length + 80;
       this.render();
     });
-    this.querySelectorAll("[data-debug-select]").forEach((btn) => {
-      btn.addEventListener("pointerdown", (ev) => {
-        ev.stopPropagation();
-      });
-      btn.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        this._debugSelectedKey = ev.currentTarget?.getAttribute("data-debug-select") || "";
-        this.render();
-      });
+    this.querySelector("[data-debug-search]")?.addEventListener("input", ev => {
+      this._debugSearchQuery = ev.currentTarget.value;
+      this._debugLimit = 80;
+      this.render();
     });
-    this.querySelectorAll("[data-debug-entry-action]").forEach((btn) => {
-      btn.addEventListener("pointerdown", (ev) => {
-        ev.stopPropagation();
-      });
-      btn.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const container = ev.currentTarget.closest(".hik-debug-detail-pane");
-        const textarea = container?.querySelector(".hik-debug-textarea");
-        const text = textarea?.value || textarea?.textContent || "";
-        const action = ev.currentTarget.getAttribute("data-debug-entry-action");
-        if (action === "copy") this.copyDebugText(text);
-        if (action === "download") this.downloadDebugText(text, "hikvision-debug-entry");
-      });
-    });
-    this.querySelectorAll("[data-debug-global-action]").forEach((btn) => {
-      btn.addEventListener("pointerdown", (ev) => {
-        ev.stopPropagation();
-      });
-      btn.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const action = ev.currentTarget.getAttribute("data-debug-global-action");
-        const combined = this._getFilteredDebugEntries().map((entry) => this.formatDebugEntryText(entry)).join("\n\n");
-        if (action === "copy-all") this.copyDebugText(combined);
-        if (action === "download-all") this.downloadDebugText(combined, "hikvision-debug-dashboard");
-        if (action === "copy-last-ptz-trace") {
-          const trace = this._findDebugTraceEntries(this._getLatestTraceIdForCategory("ptz") || this._getLatestTraceIdForCategory("webrtc"));
-          const traceText = trace.length ? trace.map((entry) => this.formatDebugEntryText(entry)).join("\n\n") : "No PTZ trace entries available.";
-          this.copyDebugText(traceText);
-        }
-        if (action === "clear") {
-          this._debugEntries = (this._debugEntries || []).filter((entry) => entry.source === "backend");
-          this.render();
-        }
-      });
-    });
+    this.querySelector(".hd-feed")?.addEventListener("scroll", ev => {
+      if (ev.currentTarget.scrollTop > 8 && this._debugFollowLatest) this._setDebugFollow(false);
+    }, { passive:true });
     this.querySelector("#hik-playback-start")?.addEventListener("click", () => this.startPlayback());
     this.querySelector("#hik-playback-stop")?.addEventListener("click", () => this.stopPlayback());
     this.querySelector("#hik-playback-pause")?.addEventListener("click", () => this.pausePlayback());
@@ -8460,29 +8415,6 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       const output = this.querySelector('output[for="hik-speed"]');
       if (output) output.value = ev.target.value;
     });
-    this.querySelector('[data-debug-follow-toggle]')?.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      this._debugFollowLatest = !this._debugFollowLatest;
-      const feed = this.querySelector(".hik-debug-feed");
-      if (this._debugFollowLatest && feed) {
-        this._debugViewState = {
-          ...(this._debugViewState || {}),
-          feedAtBottom: true,
-          feedScrollTop: Math.max(0, feed.scrollHeight - feed.clientHeight),
-        };
-      }
-      this.render();
-    });
-    this.querySelector(".hik-debug-feed")?.addEventListener("scroll", (ev) => {
-      this._updateDebugFollowStateFromScroll(ev.currentTarget);
-    }, { passive: true });
-    this.querySelector(".hik-debug-terminal-body")?.addEventListener("scroll", (ev) => {
-      this._debugViewState = {
-        ...(this._debugViewState || {}),
-        terminalBodyScrollTop: ev.currentTarget?.scrollTop || 0,
-      };
-    }, { passive: true });
     this._restoreDebugViewState?.();
     if (focusId) {
       const target = Array.from(this.querySelectorAll("[id]")).find(el => el.id === focusId);

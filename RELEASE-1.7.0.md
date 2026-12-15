@@ -9,7 +9,8 @@
 - **Grid view** opens from the four-square button between the arrows. Select a tile to make it primary, then press the button again to return to that feed. The speaker follows the primary camera.
 - **Playback** opens blank when idle. Choose a recording time and press **Play**. Status distinguishes a request from buffering, playing, pausing and seeking. **Return to live** restores the live source.
 - **Audio Sentinel** shows microphone levels, peaks, selected channels and processing delays. A brief caption identifies detected sounds on the matching camera. The speaker can stay off. [Configure sound notifications](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/audio-sentinel.md).
-- **Alarms** shows what the recorder has reported and what remains unknown. A connected stream can still have incomplete coverage.
+- **Alarms** shows what the recorder has reported and what remains unknown. Review up to 50 recent messages and see why the bridge applied or skipped them.
+- **Debug log** groups live status, records camera count changes and lets you filter, inspect and export events.
 
 ## Upgrade
 

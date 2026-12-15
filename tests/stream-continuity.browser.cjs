@@ -194,6 +194,106 @@ async function main() {
     assert.equal(await page.evaluate(()=>selections.length),1);
     await page.click("#hc-audio");
     console.log("Sentinel picker saves selected channels, blocks empty lists and cancels without changes");
+    await page.evaluate(() => {
+      window.alarmPlayer=card.querySelector("test-player");
+      states["binary_sensor.demo_events"]={state:"on",attributes:{entry_id:"demo",
+        bridge_role:"alarm_stream",alarm_inventory_available:true,alarm_input_ids:["1","2","3","4"],
+        alarm_messages_received:28,alarm_events_applied:0,alarm_recent_messages:Array.from({length:28},(_,i)=>({
+          type:"Notice"+i,channel:"1",received:"2026-12-15T16:20:00Z",result:"unsupported_type"
+        }))}};
+      card._videoAccessoryPanel="alarm";
+      update();
+    });
+    await page.click(".hc-alarm-log summary");
+    await page.waitForFunction(()=>card._getPanelOpenState("alarm-messages", false));
+    const alarmCheck=await page.evaluate(async()=>{
+      card.querySelector(".hc-message-list").scrollTop=70;
+      const stream=states["binary_sensor.demo_events"].attributes;
+      stream.alarm_messages_received++;
+      stream.alarm_recent_messages.unshift({type:"VMD",state:"active",channel:"2",result:"applied"});
+      stream.alarm_events_applied++;
+      update();
+      await new Promise(requestAnimationFrame);
+      const list=card.querySelector(".hc-message-list");
+      return {open:card.querySelector(".hc-alarm-log").open,rows:list.children.length,offset:list.scrollTop,
+        fits:list.scrollWidth<=list.clientWidth,player:!!alarmPlayer && alarmPlayer===card.querySelector("test-player")};
+    });
+    assert.deepEqual(alarmCheck,{open:true,rows:29,offset:70,fits:true,player:true});
+    await page.click(".hc-alarm-log summary");
+    console.log("Alarm message list fits, retains scroll and leaves the stream attached");
+    await page.evaluate(async () => {
+      card.setConfig({debug:{enabled:true},controls_mode:"toggle"});
+      card._videoAccessoryPanel="";
+      card._debugOverlayOpen=true;
+      update();
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      window.debugPlayer=card.querySelector("test-player");
+      card._debugEntries=[];
+      for (let i=0; i<83; i++) card._pushDebug("video","info","frame_"+i,"Frame received");
+      card._pushDebug("ptz","warn","ptz_retry","Retrying movement",{trace_id:"example",token:"secret"});
+      card.render();
+    });
+    const panel=page.locator(".hd-panel");
+    assert.match(await panel.innerText(), /29 received · 1 applied/);
+    assert.equal(await panel.locator(".hd-item").count(),80);
+    const exportsCheck=await page.evaluate(()=>{
+      const exported={};
+      try {
+        card.copyDebugText=text=>{exported.copy=text;};
+        card.downloadDebugText=text=>{exported.download=text;};
+        for(const action of ["copy-all","download-all","copy-last-ptz-trace"]) {
+          card.querySelector('[data-debug-global-action="'+action+'"]').click();
+          if(action==="copy-all") exported.all=exported.copy;
+        }
+      } finally {
+        delete card.copyDebugText;
+        delete card.downloadDebugText;
+      }
+      return {same:exported.all===exported.download,older:exported.all.includes("Event: frame_0"),
+        trace:exported.copy.includes("Trace: example") && !exported.copy.includes("frame_"),
+        private:exported.all.includes("secret")};
+    });
+    assert.deepEqual(exportsCheck,{same:true,older:true,trace:true,private:false});
+    await panel.locator("[data-debug-global-action=categories]").click();
+    for (const width of [320,375,520,800,1200]) {
+      await page.evaluate(w=>{scroller.style.width=w+"px";},width);
+      assert.ok(await panel.evaluate(el=>[el,...el.querySelectorAll(".hd-tools,.hd-feed,.hd-stats,button")].every(
+        node=>node.scrollWidth<=node.clientWidth+1)), "Debug controls must fit at "+width);
+    }
+    await page.evaluate(()=>{scroller.style.width="375px";});
+    await panel.locator('[data-debug-value="ptz"]').click();
+    assert.equal(await panel.locator(".hd-item").count(),1);
+    await panel.locator(".hd-event").click();
+    assert.doesNotMatch(await panel.locator("pre").innerText(),/secret/);
+    await panel.locator("#hc-debug-search").fill("missing");
+    assert.ok(await page.evaluate(()=>document.activeElement.id==="hc-debug-search"));
+    assert.match(await panel.innerText(),/No matching events/);
+    await panel.locator("[data-debug-global-action=reset]").click();
+    await panel.locator("[data-debug-global-action=categories]").click();
+    await panel.locator("[data-debug-global-action=more]").click();
+    assert.equal(await panel.locator(".hd-item").count(),84);
+    const anchored=await page.evaluate(()=>{
+      const feed=()=>card.querySelector(".hd-feed");
+      const offset=()=>card.querySelector('[data-key="frontend:4"]').getBoundingClientRect().top-feed().getBoundingClientRect().top;
+      feed().scrollTop=feed().scrollHeight;
+      const before=offset();
+      card._pushDebug("audio","info","audio_start","Monitoring started");
+      card.render();
+      return Math.abs(offset()-before)<2;
+    });
+    assert.ok(anchored,"An incoming event must not move the reader away from older events");
+    await panel.locator("[data-debug-follow-toggle]").click();
+    assert.equal(await panel.locator(".hd-feed").evaluate(el=>el.scrollTop),0);
+    assert.match(await panel.locator(".hd-event").first().innerText(),/audio_start/);
+    await panel.locator(".hd-feed").evaluate(el=>{el.scrollTop=200;});
+    await page.waitForSelector('[data-debug-follow-toggle][aria-pressed=false]',{timeout:2500});
+    await panel.locator("[data-debug-global-action=clear]").click();
+    assert.match(await panel.innerText(),/Waiting for events/);
+    assert.ok(await page.evaluate(()=>!!debugPlayer && debugPlayer===card.querySelector("test-player")));
+    await panel.locator("[data-debug-global-action=close]").click();
+    assert.equal(await panel.count(),0);
+    console.log("Debug layout, filters, focus, event details, pagination, scroll anchoring and stream continuity passed");
     const mini = await page.evaluate(async () => {
       card.setConfig({card_mode:"mini",controls_mode:"toggle"});
       update();

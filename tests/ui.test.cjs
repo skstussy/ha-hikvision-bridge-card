@@ -605,6 +605,60 @@ test("connected stream with four unreported inputs shows all eleven unknown stat
   assert.doesNotMatch(html,/All clear|Disconnected/);
 });
 
+test("quiet stream distinguishes unreported states from unsupported messages",()=>{
+  const {render,stream}=alarmPanel();
+  Object.assign(stream.attributes,{alarm_messages_received:28,alarm_events_applied:0,alarm_recent_messages:[
+    {type:"KeepAlive",state:null,channel:null,received:"2026-12-15T12:00:01Z",result:"unsupported_type"}
+  ]});
+  const html=render();
+  assert.match(html,/Awaiting alarm reports/);
+  assert.match(html,/Recent messages · 1 of 28/);
+  assert.match(html,/KeepAlive/);
+  assert.match(html,/Unrecognized type/);
+  assert.doesNotMatch(html,/Incomplete coverage|All clear|Stream disconnected/);
+  stream.state="off";
+  assert.doesNotMatch(render(),/KeepAlive|Recent messages|Awaiting alarm reports/);
+});
+
+test("old bridges show counters and no fabricated alarm history",()=>{
+  const {render,stream}=alarmPanel();
+  Object.assign(stream.attributes,{alarm_messages_received:28,alarm_events_applied:0});
+  assert.match(render(),/provides counters only/);
+  stream.attributes.alarm_recent_messages=[];
+  assert.match(render(),/Waiting for the recorder to send/);
+});
+
+test("message history escapes fields, labels inputs and caps the display",()=>{
+  const {render,stream}=alarmPanel();
+  Object.assign(stream.attributes,{alarm_messages_received:51,alarm_events_applied:1,alarm_recent_messages:[
+    {type:"IO",state:"active",channel:"3",result:"applied"},
+    {type:"<img>",state:"<svg>",channel:"<script>",result:"__proto__"},
+    ...Array.from({length:49},(_,i)=>({type:"notice"+i,result:"unknown_channel"}))
+  ]});
+  const html=render();
+  assert.match(html,/IO · Input 3/);
+  assert.match(html,/hc-applied">Applied/);
+  assert.match(html,/&lt;img&gt;/);
+  assert.match(html,/Channel not found/);
+  assert.match(html,/50 of 51/);
+  assert.doesNotMatch(html,/<img>|<svg>|<script>|notice48/);
+});
+
+test("temporary entity loss keeps the selection, explains recovery and never redirects controls",()=>{
+  const {card,render,states,calls}=setup();
+  const original=states["camera.a_camera_1"];
+  render();
+  states["camera.a_camera_1"]={state:"unavailable",attributes:{}};
+  assert.match(render(),/Cameras temporarily unavailable/);
+  states["camera.a_camera_2"]={state:"idle",attributes:{entry_id:"A",channel:"2",online:true}};
+  assert.match(render(),/Selected camera unavailable/);
+  assert.equal(card.selectedCamera,null);
+  states["camera.a_camera_1"]=original;
+  render();
+  assert.equal(card.selectedCamera.channel,"1");
+  assert.equal(calls.length,0);
+});
+
 test("disconnect is distinct from a quiet connection and hides stale event details",()=>{
   const {render,stream}=alarmPanel();
   stream.state="off";
@@ -742,6 +796,86 @@ test("a failed Sentinel stop offers a stop retry instead of starting monitoring"
   assert.match(view,/Microphone shutdown incomplete/);
   assert.match(view,/id="hc-sentinel-all" data-enabled="true"/);
   assert.match(view,/Retry stop/);
+});
+
+function debugSetup() {
+  const state = setup({debug:{enabled:true}});
+  const {card,render} = state;
+  delete card._pushDebug;
+  card._debugOverlayOpen = true;
+  render();
+  card._debugEntries = [];
+  return state;
+}
+
+test("debug summary distinguishes missing events, unmatched filters and unknown connectivity", () => {
+  const {card,attrs,states,render} = debugSetup();
+  states["binary_sensor.a_camera_1_online"]={state:"unavailable",attributes:{entry_id:"A",channel:"1",bridge_role:"online"}};
+  delete attrs.online;
+  const view=render().split('aria-label="Debug dashboard"').pop();
+  assert.match(view,/Waiting for events/);
+  assert.match(view,/Connectivity unknown/);
+  assert.match(view,/Front &lt;door&gt;/);
+  assert.match(view,/Card only/);
+  assert.doesNotMatch(view,/Overlay false|data-debug-select=/);
+  card._debugSearchQuery="nothing";
+  assert.match(render(),/No matching events/);
+  card._debugOverlayOpen=false;
+  assert.doesNotMatch(render(),/class="hd-panel"/);
+});
+
+test("debug events merge chronologically, retaining recorder scope, warning level and trace", () => {
+  const {card,render}=debugSetup();
+  card._pushDebug("video","info","recent","Video ready");
+  const event={id:"dbg-1",ts:"2001-01-01T10:00:00Z",level:"warning",category:"ptz",
+    event:"older",context:{trace_id:"trace-1"},message:"Check recorder"};
+  card._syncBackendDebugEntries([event]);
+  card._syncBackendDebugEntries([event]);
+  const entries=card._getFilteredDebugEntries();
+  assert.equal(entries.length,2);
+  assert.equal(entries[0].event,"recent");
+  assert.equal(entries[1].camera,"");
+  assert.equal(entries[1].level,"warn");
+  assert.equal(card._getLatestTraceIdForCategory("ptz"),"trace-1");
+  card._debugFilters={categories:["ptz"],levels:["warn"]};
+  assert.equal(card._getFilteredDebugEntries().length,1);
+  assert.match(render(),/data-debug-select="backend:dbg-1"/);
+});
+
+test("debug event output escapes markup and redacts credentials in messages and exports", () => {
+  const {card,render}=debugSetup();
+  const entry=card._pushDebug("video","error","video_error",
+    '<img src=x> https://admin:private@camera/stream?token=private Authorization: Bearer private',
+    {access_token:"private",path:"rtsp://admin:private@camera/"});
+  card._debugSelectedKey=card._debugRowKey(entry);
+  const view=render();
+  assert.match(view,/&lt;img src=x&gt;/);
+  assert.doesNotMatch(view,/private|<img src=x>/);
+  assert.doesNotMatch(card.formatDebugEntryText(entry),/private/);
+});
+
+test("repeated audio probes log only state changes while debug is active", () => {
+  const {card}=debugSetup();
+  for (const hasMedia of [true,true,false,false,true]) card._pushAudioDebug("media_sync_probe",{hasMedia});
+  assert.equal(card._debugEntries.length,3);
+  card._debugOverlayOpen=false;
+  card._pushAudioDebug("media_sync_probe",{hasMedia:false});
+  assert.equal(card._debugEntries.length,3);
+});
+
+test("debug records a single loss and recovery when cameras temporarily disappear", () => {
+  const {card,states,render}=debugSetup();
+  const camera=states["camera.a_camera_1"];
+  states["camera.a_camera_1"]={state:"unavailable",attributes:{}};
+  render();
+  render();
+  states["camera.a_camera_1"]=camera;
+  const view=render();
+  assert.match(view,/Available cameras changed from 1 to 0/);
+  assert.match(view,/Available cameras changed from 0 to 1/);
+  const changes=card._debugEntries.filter(e=>e.event==="camera_count_changed");
+  assert.equal(changes.length,2);
+  assert.ok(changes.every(e=>!e.camera));
 });
 
 test("historical classifier results do not look active after their deadline", () => {
