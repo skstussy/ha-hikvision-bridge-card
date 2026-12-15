@@ -599,6 +599,9 @@ async function main() {
       const video=document.createElement("video");
       video.muted=true;
       video.srcObject=source.captureStream(10);
+      // Simulate HA's nested player with its own inset and fitting rules.
+      player.style.position="relative";
+      video.style.cssText="position:absolute;left:4%;top:3%;width:92%;height:90%;object-fit:contain;object-position:45% 60%";
       player.shadowRoot.replaceChildren(video);
       context.fillStyle="#20bf40";
       context.fillRect(0,0,source.width,source.height);
@@ -606,6 +609,29 @@ async function main() {
       window.testRecording=video;
     });
     await page.waitForFunction(()=>testRecording.readyState>=2 && testRecording.videoWidth===320);
+    const checkRecordingLayout = async (width, paused) => {
+      await page.setViewportSize({width,height:1000});
+      const result=await page.evaluate(({width,paused})=>{
+        scroller.style.width=width+"px";
+        const host=card.querySelector("#hikvision-video-host").getBoundingClientRect();
+        const media=paused ? card.querySelector("#hikvision-video-host canvas") : testRecording;
+        const box=media.getBoundingClientRect();
+        const style=getComputedStyle(media);
+        const badge=card.querySelector(".hc-feed.recorded").getBoundingClientRect();
+        const controls=card.querySelector(".hc-media").getBoundingClientRect();
+        return {
+          box:[box.left-host.left,box.top-host.top,box.width,box.height],
+          fit:style.objectFit,position:style.objectPosition,
+          clear:badge.left>=host.left+host.width/2-1 && badge.right<=host.right &&
+            badge.top>=host.top && badge.bottom<=controls.top && badge.width>0
+        };
+      },{width,paused});
+      assert.ok(result.clear,`Recording badge must clear the clock and toolbar at ${width}px`);
+      return result;
+    };
+    const sizes=[280,340,780,1536];
+    const playing=new Map();
+    for(const width of sizes) playing.set(width,await checkRecordingLayout(width,false));
     await page.click("#hik-playback-pause-overlay");
     await page.waitForSelector("#hikvision-video-host canvas");
     assert.ok(await page.evaluate(()=>{
@@ -616,6 +642,15 @@ async function main() {
       return r<65 && g>150 && b<95 && !testRecording.isConnected && still.isConnected &&
         card.querySelector("[data-playback-status]").textContent==="Paused";
     }));
+    for(const width of sizes.slice().reverse()){
+      const paused=await checkRecordingLayout(width,true);
+      const before=playing.get(width);
+      assert.equal(paused.fit,before.fit);
+      assert.equal(paused.position,before.position);
+      paused.box.forEach((n,i)=>assert.ok(Math.abs(n-before.box[i])<1,
+        `Paused frame at ${width}px changed from ${before.box} to ${paused.box}`));
+    }
+    console.log("Recording badges clear the clock and paused frames preserve the player layout at", sizes);
     await page.click("#hik-playback-resume-overlay");
     await page.waitForFunction(()=>seekCalls.filter(s=>s.action==="playback_seek").length===2);
     await page.evaluate(()=>{

@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b14";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b15";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -6169,6 +6169,22 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       frame.height = Math.max(1, Math.round(video.videoHeight * scale));
       frame.setAttribute("aria-label", "Paused recording");
       frame.style.objectFit = "contain";
+      // HA can center a smaller player inside the host in fullscreen. Match
+      // its box before detaching it, independent of the canvas pixel limit.
+      const outer = host.getBoundingClientRect();
+      const box = video.getBoundingClientRect();
+      if (outer.width && outer.height && box.width && box.height) {
+        const style = getComputedStyle(video);
+        Object.assign(frame.style, {
+          position: "absolute",
+          left: `${100 * (box.left - outer.left) / outer.width}%`,
+          top: `${100 * (box.top - outer.top) / outer.height}%`,
+          width: `${100 * box.width / outer.width}%`,
+          height: `${100 * box.height / outer.height}%`,
+          objectFit: style.objectFit,
+          objectPosition: style.objectPosition,
+        });
+      }
       frame.getContext("2d").drawImage(video, 0, 0, frame.width, frame.height);
       return frame;
     } catch {
@@ -7582,6 +7598,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           .hik-video-block.is-mini .hik-video-refocus-btn { display:none; }
           .hik-video-block.is-playback { box-shadow: inset 0 0 0 2px rgba(220, 36, 36, 0.85), inset 0 1px 0 rgba(255,255,255,0.04), 0 18px 34px rgba(0,0,0,0.26), 0 0 0 1px rgba(255,80,80,0.18); }
           #hikvision-video-host { width:100%; height:100%; display:block; }
+          #hikvision-video-host:has(> canvas) { position:relative; background:#000; }
           #hikvision-video-host > * { width:100%; height:100%; display:block; }
           .hik-video-ptz-overlay { position:absolute; inset:0; z-index:4; pointer-events:none; opacity:0; transform:scale(0.985); transition:opacity 180ms ease, transform 180ms ease; }
           .hik-video-block:hover .hik-video-ptz-overlay,
@@ -8126,6 +8143,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           .hc-feed { top:10px; left:10px; font-weight:600; font-size:12px; padding:5px 10px; max-width:94%; pointer-events:none; }
           .hc-feed::before { content:""; display:inline-block; border-radius:100%; width:8px; height:8px; margin-right:6px; background:#ffbf51; }
           .hc-feed.live::before { background:#4de0a4; }
+          /* Leave the recorder's upper-left clock visible even on a phone. */
+          .hc-feed.recorded { left:auto; right:10px; max-width:calc(50% - 10px); text-wrap:balance; }
           .hc-feed.recorded::before { background:#82bcff; }
           .hc-shell #hc-playback-empty { position:absolute; inset:0; background:#000; }
           .hc-play-status { padding:6px 12px; border-radius:16px; font-weight:650;
@@ -8342,7 +8361,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           .hc-shell .hc-recent button { flex:1 0 auto; font-size:13px; min-height:44px; padding:6px 8px; }
           .hc-shell .hik-grid-tile .hc-tile-label { position:absolute; inset:auto 0 0; display:flex; align-items:center;
             padding:18px 8px 6px; gap:6px; color:white; font-size:12px; background:linear-gradient(transparent,rgba(0,0,0,.84)); pointer-events:none; }
-          .hc-grid-recorded { position:absolute; z-index:2; top:4px; left:4px; padding:3px 5px;
+          .hc-grid-recorded { position:absolute; z-index:2; top:4px; right:4px; padding:3px 5px;
             background:#853011; color:white; font-size:clamp(10px,1vw,13px); font-weight:700; border-radius:5px; pointer-events:none; }
           .hc-tile-label strong { font-variant-numeric:tabular-nums; flex:none; }
           .hc-tile-label ha-icon { color:#ffcc72; --mdc-icon-size:17px; flex:none; }
