@@ -240,6 +240,35 @@ async function main() {
     });
     assert.match(await page.locator("#hc-mic-0").innerText(),/47%/);
     await page.waitForSelector(".hc-sound",{state:"detached"});
+    await page.evaluate(()=>{
+      Object.assign(states["sensor.audio"].attributes,{
+        sentinel_sound_options:["speech","birdsong","cough"],sentinel_sound_defaults:["speech","birdsong"],
+        sentinel_sounds:["speech"],native_stream_error:"FFmpeg reported a stream error",sentinel_channels:["2"]
+      });
+      states["sensor.sound_count"]={state:"2",attributes:{entry_id:"demo",channel:"1",bridge_role:"sentinel_today",
+        sound_counts:{speech:2},sentinel_days:[{date:"2026-12-15",count:2,complete:false}]}};
+      update();
+    });
+    await page.waitForSelector("#hc-sound-edit");
+    assert.match(await page.locator("#hik-sentinel-stream-toggle").innerText(),/Stop monitoring/i);
+    await page.click("#hc-sound-edit");
+    await page.fill("#hc-sound-search","cough");
+    assert.equal(await page.locator(".hc-sound-list label:visible").count(),1);
+    await page.check('[data-sound="cough"]');
+    await page.evaluate(()=>update());
+    assert.ok(await page.isChecked('[data-sound="cough"]'));
+    await page.click("#hc-sound-clear");
+    assert.ok(await page.isDisabled("#hc-sound-apply"));
+    await page.click("#hc-sound-default");
+    assert.ok(await page.isChecked('[data-sound="birdsong"]'));
+    await page.click("#hc-sound-cancel");
+    await page.click("#hc-sound-history");
+    await page.waitForSelector('[data-history="sound"] [data-motion-date]');
+    assert.ok(await page.evaluate(()=>{
+      const history=card.querySelector(".hc-sound-history");
+      return history.scrollWidth<=history.clientWidth+1;
+    }));
+    await page.click("#hc-sound-history");
     assert.ok(await page.evaluate(()=>livePlayer.isConnected && livePlayer===card.querySelector("test-player")));
     await page.click("#hc-mic-7");
     assert.equal(await page.evaluate(()=>card.selectedCamera.channel),"8");

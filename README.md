@@ -6,7 +6,7 @@
 
 View a single camera or a live grid in Home Assistant. Move a PTZ camera inside the video, find a recording, inspect alarms and select microphones for Audio Sentinel. Use the **full card** for all tools or a **mini card** for a compact live view.
 
-[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b11 notes](RELEASE-1.7.0b11.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
+[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b12 notes](RELEASE-1.7.0b12.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
 
 ## Install with HACS
 
@@ -14,7 +14,7 @@ View a single camera or a live grid in Home Assistant. Move a PTZ camera inside 
 2. Search HACS for **HA Hikvision Bridge Card**. If missing, add [this repository](https://github.com/skstussy/ha-hikvision-bridge-card) as a **Dashboard** repository using [Custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/). Download the card.
 3. Hard-refresh the dashboard. Add a manual card and paste a configuration below. Keep recorder URLs and passwords out of the YAML.
 
-**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b11` with bridge `1.2.0b8`.
+**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b12` with bridge `1.2.0b9`.
 
 ### Manual installation
 
@@ -108,6 +108,14 @@ This example is a 3×3 layout with an empty last cell. Slashes separate rows. Se
 Search or combine severity and category filters. Select an event for its details. Scrolling down pauses automatic following. Choose **Follow latest** to return to the newest event. **Copy matches** and **Download matches** include all matching events in the buffer, including older rows. **Clear card events** keeps bridge events. Review exports for private information before sharing them. Close the panel when finished to reduce browser load.
 
 **More.** Find stream settings, camera and recorder information, storage, audio and diagnostics here. Individual monitoring under **More → Audio** is separate from recorder-wide Sentinel. The card has speaker playback only and provides no talkback.
+
+### Sound preferences and history
+
+With a compatible bridge, open **Sentinel → Choose sounds**. Search and select labels, then press **Save sounds**. There are 30 default categories and 30 additional options. **Restore defaults** resets the selection when you save. Sounds apply to all selected microphones on that recorder. Saving sounds leaves listening on or off as it was.
+
+Select a microphone and open **30-day history**. Each count represents a Sentinel notification event. Select a day to review its labels and confidence scores and start available recordings ten seconds before an event. The most recent 512 details per day per camera are available, with full daily totals. A dash means no data. History begins with the updated bridge.
+
+An **Individual session** is separate from Sentinel. Use the named camera’s **Stop monitoring** button above the diagnostics to end that session. Muting speaker playback leaves monitoring unchanged.
 
 ## Troubleshooting
 

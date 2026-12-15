@@ -689,6 +689,88 @@ test("last motion avoids fabricated times from missing or restored attributes",(
   assert.equal(history(),undefined);
 });
 
+// Independent streams, sound choices and event replay
+function soundPanel() {
+  const env=setup();
+  const {card,states}=env;
+  card._videoAccessoryPanel="audio_console";
+  const a={entry_id:"A",channel:"1",bridge_role:"audio_native_stream_status",
+    sentinel_enabled:true,sentinel_total:1,sentinel_listening:["2"],sentinel_missing:[],
+    sentinel_available:["1","2"],sentinel_channels:["2"],sentinel_sounds:["speech"],
+    sentinel_sound_options:["speech","dog_bark","cough"],sentinel_sound_defaults:["speech","dog_bark"],
+    native_stream_error:"FFmpeg reported a stream error",native_stream_last_audio:new Date().toISOString()};
+  states["sensor.stream"]={state:"running",attributes:a};
+  states["sensor.sounds"]={state:"2",attributes:{entry_id:"A",channel:"1",bridge_role:"sentinel_today",
+    sound_counts:{speech:2},sentinel_days:[{date:"2026-12-15",count:2,complete:false},
+    {date:"2026-12-14",count:0,complete:true},{date:"2026-12-13",count:null,complete:false}]}};
+  return env;
+}
+
+test("an independent microphone stop remains above FFmpeg warnings and targets one camera",async()=>{
+  const {card,states,render,calls}=soundPanel();
+  const html=render();
+  assert.match(html,/Individual session/);
+  assert.match(html,/Stop monitoring · Front/);
+  assert.match(html,/Audio is arriving. Last warning/);
+  assert.ok(html.indexOf("Stop monitoring ·")<html.indexOf("FFmpeg reported"));
+  assert.doesNotMatch(html,/hik-audio-note fill[^<]*><ha-icon icon="mdi:alert"/);
+  await card._toggleAudioStream(card._getAudioSentinelState({audioStreamStatus:"sensor.stream"}),"active");
+  assert.equal(calls[0].service,"audio_stop_stream");
+  assert.equal(String(calls[0].channel),"1");
+  states["sensor.stream"].state="stopped";
+  assert.doesNotMatch(render(),/FFmpeg reported/);
+  states["sensor.stream"].state="error";
+  states["sensor.stream"].attributes.native_stream_active=true;
+  assert.match(render(),/Stop monitoring ·/);
+  states["sensor.stream"].attributes.sentinel_channels=["1"];
+  assert.doesNotMatch(render(),/id="hik-sentinel-stream-toggle"/);
+});
+
+test("sound preferences save without changing listening state or camera selection",async()=>{
+  const {card,render,calls}=soundPanel();
+  assert.match(render(),/Choose sounds · 1/);
+  const draft=card._soundDraft={entry:"A",selected:new Set(["cough"]),defaults:new Set(["speech","dog_bark"]),
+    available:["speech","dog_bark","cough"],search:"dog"};
+  assert.match(render(),/Restore defaults/);
+  assert.match(render(),/data-sound="dog_bark"/);
+  await card._saveSounds(draft);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{service:"audio_sentinel",entry_id:"A",sounds:["cough"]}]);
+  draft.selected=new Set(draft.defaults);
+  card._soundDraft=draft;
+  await card._saveSounds(draft);
+  assert.equal(calls[1].sounds,"default");
+  draft.entry="B";
+  card._soundDraft=draft;
+  await card._saveSounds(draft);
+  assert.equal(calls.length,2);
+});
+
+test("Sentinel calendar keeps sound labels, confidence and ten-second replay separate from motion",async()=>{
+  const {card,render,calls,states}=soundPanel();
+  card._soundHistoryOpen="A";
+  const html=render();
+  assert.match(html,/Sentinel detections today · 2/);
+  assert.match(html,/0 detections/);
+  assert.match(html,/No data/);
+  assert.match(html,/Sound history/);
+  card._hass.callWS=async m=>{
+    assert.equal(m.type,"ha_hikvision_bridge/sentinel_history");
+    assert.equal(m.entity_id,"camera.a_camera_1");
+    return {day:m.day,total:2,offset:m.offset,retained:1,
+      events:[{time:1797253200,playback:1797253200,label:"speech <tag>",confidence:0.713}]};
+  };
+  await card._loadMotionDay(card.selectedCamera,"2026-12-15",0,true);
+  const detail=render();
+  assert.match(detail,/speech &lt;tag&gt; · 71%/);
+  assert.match(detail,/latest 1 detections/);
+  assert.doesNotMatch(detail,/>Older</);
+  assert.ok(!card._motionPage);
+  await card._playMotion(card.selectedCamera,card._soundPage,0);
+  assert.equal(calls.at(-1).timestamp,new Date(1797253190000).toISOString());
+  states["sensor.sounds"].attributes.restored=true;
+  assert.equal(card._soundSummary("sensor.sounds"),null);
+});
+
 function motionPanel() {
   const setup = alarmPanel();
   const {states}=setup;
