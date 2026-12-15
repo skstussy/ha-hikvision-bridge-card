@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const source = fs.readFileSync(require("node:path").resolve(__dirname, "../ha-hikvision-bridge-card.js"), "utf8");
 
-function setup(options = {}) {
+function setup(options = {}, environment = {}) {
   const elements = new Map(), events = [], calls = [];
   const noop = () => {};
   vm.runInNewContext(source, {
@@ -17,6 +17,7 @@ function setup(options = {}) {
     },
     CustomEvent: class { constructor(type, data) { this.detail = data.detail; } },
     customElements: { get: n => elements.get(n), define: (n, cls) => elements.set(n, cls) },
+    ...environment,
   });
   const card = new (elements.get("ha-hikvision-bridge-card"))();
   const editor = new (elements.get("ha-hikvision-bridge-card-editor"))();
@@ -29,6 +30,72 @@ function setup(options = {}) {
   const render = () => { card.render(); return card.innerHTML.split("</style>").pop(); };
   return { card, editor, render, attrs, events, calls, states };
 }
+
+test("a frozen live stream stops retrying after three attempts and ignores hidden or paused video",()=>{
+  let now=1000, callback, retries=0;
+  const document={hidden:true};
+  const {card}=setup({}, {document,Date:class extends Date {static now(){return now;}},
+    window:{clearTimeout(){},setTimeout(fn){callback=fn;}}});
+  const host={isConnected:true,getClientRects:()=>[{}]};
+  const video={readyState:4,paused:false,currentTime:5,getVideoPlaybackQuality:()=>({totalVideoFrames:12})};
+  card._findNestedSelector=()=>video;
+  card.isConnected=true;
+  const mount=()=>{card._videoSignature="camera";card._watchLivePlayer(host,"camera");};
+  card.render=()=>{if(!card._videoSignature){retries++;mount();}};
+  mount();
+  const tick=()=>{now+=5000;callback();};
+  for(let i=0;i<10;i++)tick();
+  document.hidden=false;
+  video.paused=true;
+  for(let i=0;i<10;i++)tick();
+  assert.equal(retries,0);
+  video.paused=false;
+  for(let i=0;i<100;i++){video.currentTime++;tick();}
+  assert.equal(retries,3);
+  assert.equal(card._liveHealth.status,"Stalled");
+  delete video.getVideoPlaybackQuality;
+  for(let i=0;i<15;i++){video.currentTime++;tick();}
+  assert.equal(card._liveHealth.status,"Playing");
+  assert.equal(card._liveHealth.retries,0);
+});
+
+test("health checks flag stale polls, analysis skips and missing cameras without leaking recorder details",()=>{
+  const {card,states}=setup();
+  states["sensor.nvr"]={state:"online",attributes:{device_name:"private",dashboard_api:1,last_poll:1}};
+  states["sensor.audio"]={state:"running",attributes:{sentinel_enabled:true,sentinel_status:"running",
+    sentinel_listening:["1"],sentinel_total:2,sentinel_dropped:7,sentinel_diagnostics:{windows:100}}};
+  states["camera.lost"]={state:"unavailable",attributes:{entry_id:"A",channel:"2"}};
+  const rows=card._healthRows({}, {audioStreamStatus:"sensor.audio"}, {dvr:"sensor.nvr"});
+  for(const label of ["Last successful poll","Analysis skipped","Cameras online","Sentinel"])
+    assert.ok(rows.find(r=>r.label===label)?.warn,label);
+  assert.doesNotMatch(JSON.stringify(rows),/private|camera\.lost/);
+});
+
+test("event groups keep cameras distinct and respect confidence and the ten second boundary",()=>{
+  const {card}=setup();
+  const sound={kind:"Sound",key:"A",time:50,confidence:0.64};
+  const rows=[sound,{key:"B",time:49},{key:"A",time:40},{key:"A",time:39}];
+  const groups=card._incidents(rows,{group:true,confidence:60});
+  assert.equal(groups.length,3);
+  assert.equal(groups[0].length,2);
+  assert.equal(card._incidents(rows,{kind:"Sound",confidence:70}).length,0);
+  assert.equal(card._incidents(rows,{group:false,key:"A"}).length,3);
+});
+
+test("an older history response cannot overwrite a different day or start playback",async()=>{
+  const {card,calls}=setup();
+  const resolvers=[];
+  card._hass.callWS=msg=>new Promise(resolve=>resolvers.push(()=>resolve({day:msg.day,
+    motion:{total:1,events:[{time:1000,playback:990}]}})));
+  const first=card._loadActivity("2026-12-14");
+  const second=card._loadActivity("2026-12-15");
+  resolvers[1]();await second;
+  resolvers[0]();await first;
+  assert.equal(card._activity.day,"2026-12-15");
+  assert.equal(card._activity.rows.length,1);
+  await card._playEvent({...card._activity.rows[0],key:"wrong camera"});
+  assert.equal(calls.length,0);
+});
 
 test("unrelated HA updates leave the card intact while the player receives fresh state", () => {
   const {card, states} = setup();

@@ -234,6 +234,27 @@ async function main() {
     await page.click("#hc-audio");
     assert.equal(await page.locator(".hc-mic").count(),8);
     assert.match(await page.locator(".hc-sound").innerText(),/Birdsong/);
+    const checkLiveBadge=async withSound=>{
+      const issues=await page.evaluate(withSound=>{
+        const previous=scroller.style.width;
+        const failures=[];
+        for(const width of [280,340,780,1536]){
+          scroller.style.width=width+"px";
+          const rect=selector=>card.querySelector(selector)?.getBoundingClientRect();
+          const host=rect("#hikvision-video-host");
+          const badge=rect(".hc-feed.live");
+          const sound=rect(".hc-sound");
+          const clear=box=>box.width>0 && box.left>=host.left+host.width/2-1 &&
+            box.right<=host.right && box.top>=host.top && box.bottom<=rect(".hc-media").top;
+          if(!clear(badge) || Math.abs(host.right-badge.right-10)>1 || !!sound!==withSound ||
+            (sound && (!clear(sound) || (sound.right>badge.left && sound.top<badge.bottom)))) failures.push(width);
+        }
+        scroller.style.width=previous;
+        return failures;
+      },withSound);
+      assert.deepEqual(issues,[], "Live badge must clear the camera clock, toolbar and Sentinel caption");
+    };
+    await checkLiveBadge(true);
     await page.evaluate(()=>{
       states["sensor.level"].state="47";
       states["sensor.audio"].attributes.sentinel_last.timestamp=Date.now()/1000-7.7;
@@ -242,6 +263,8 @@ async function main() {
     });
     await page.waitForFunction(()=>card.querySelector("#hc-mic-0").innerText.includes("47%"));
     await page.waitForSelector(".hc-sound",{state:"detached"});
+    await checkLiveBadge(false);
+    console.log("Live badge stays at upper right with and without a Sentinel caption");
     await page.evaluate(()=>{
       window.commands=[];
       window.refreshAudio=(level="63")=>{
@@ -335,7 +358,7 @@ async function main() {
     await page.evaluate(()=>{
       Object.assign(states["sensor.audio"].attributes,{
         sentinel_sound_options:["speech","birdsong","cough"],sentinel_sound_defaults:["speech","birdsong"],
-        sentinel_sounds:["speech"],native_stream_error:"FFmpeg reported a stream error",sentinel_channels:["2"]
+        sentinel_sounds:["speech"],sentinel_profile:{},native_stream_error:"FFmpeg reported a stream error",sentinel_channels:["2"]
       });
       states["sensor.sound_count"]={state:"2",attributes:{entry_id:"demo",channel:"1",bridge_role:"sentinel_today",
         sound_counts:{speech:2},sentinel_days:[{date:"2026-12-15",count:2,complete:false}]}};
@@ -354,6 +377,17 @@ async function main() {
     await page.click("#hc-sound-default");
     assert.ok(await page.isChecked('[data-sound="birdsong"]'));
     await page.click("#hc-sound-cancel");
+    await page.evaluate(()=>{window.profileCalls=[];card._hass.callService=async(d,s,p)=>profileCalls.push(p);});
+    await page.click("#hc-profile-edit");
+    assert.ok(await page.locator(".hc-sounds").evaluate(el=>el.scrollWidth<=el.clientWidth+1),"Sound settings overflow");
+    await page.check('[data-sound="cough"]');
+    await page.fill('[data-threshold="cough"]',"82");
+    await page.click("#hc-thresholds + details summary");
+    await page.check('[data-copy-profile="0"]');
+    await page.click("#hc-sound-apply");
+    const profile={sounds:["cough","speech"],thresholds:{cough:0.82}};
+    assert.deepEqual(await page.evaluate(()=>profileCalls),[{entry_id:"demo",sound_profiles:{"1":profile,"2":profile}}]);
+    console.log("Sound thresholds copy to only the chosen camera without toggling monitoring");
     await page.click("#hc-sound-history");
     await page.waitForSelector('[data-history="sound"] [data-motion-date]');
     assert.ok(await page.evaluate(()=>{
@@ -609,6 +643,50 @@ async function main() {
       window.testRecording=video;
     });
     await page.waitForFunction(()=>testRecording.readyState>=2 && testRecording.videoWidth===320);
+    // Compare a captured frame against a reference HA player that remains
+    // connected only in this test. Its viewport cap binds only in fullscreen.
+    await page.setViewportSize({width:1536,height:864});
+    await page.evaluate(()=>{
+      scroller.style.width="780px";
+      const root=testRecording.getRootNode();
+      const nested=document.createElement("ha-web-rtc-player");
+      nested.style.display="block";
+      root.append(nested);
+      window.insetStyle=testRecording.style.cssText;
+      nested.attachShadow({mode:"open"}).append(testRecording);
+      testRecording.style.cssText="display:block;width:100%;object-fit:contain;max-height:var(--video-max-height,calc(100vh - 97px))";
+    });
+    const compareFrame=async (capture,fullscreen)=>{
+      const bounds=await page.evaluate(capture=>{
+        const host=card.querySelector("#hikvision-video-host");
+        if(capture) {
+          host.querySelector("canvas")?.remove();
+          host.append(card._freezeRecording(host));
+        }
+        const rect=el=>{
+          const {left,top,width,height}=el.getBoundingClientRect();
+          return [left,top,width,height];
+        };
+        return {video:rect(testRecording),frame:rect(host.querySelector("canvas")),height:host.clientHeight};
+      },capture);
+      assert.equal(bounds.video[3]<bounds.height-1,fullscreen);
+      bounds.frame.forEach((n,i)=>assert.ok(Math.abs(n-bounds.video[i])<1,
+        `Fullscreen=${fullscreen} expected ${bounds.video}, got ${bounds.frame}`));
+    };
+    await compareFrame(true,false);
+    await page.click("#hik-overlay-fullscreen");
+    await page.waitForFunction(()=>document.fullscreenElement===card);
+    await compareFrame(false,true);
+    await compareFrame(true,true);
+    await page.evaluate(()=>document.exitFullscreen());
+    await compareFrame(false,false);
+    await page.evaluate(()=>{
+      card.querySelector("#hikvision-video-host canvas").remove();
+      const nested=testRecording.getRootNode().host;
+      nested.replaceWith(testRecording);
+      testRecording.style.cssText=insetStyle;
+    });
+    console.log("Paused recording tracks the HA player when entering and leaving fullscreen");
     const checkRecordingLayout = async (width, paused) => {
       await page.setViewportSize({width,height:1000});
       const result=await page.evaluate(({width,paused})=>{
@@ -660,6 +738,44 @@ async function main() {
     await page.waitForSelector("#hikvision-video-host test-player",{state:"attached"});
     assert.ok(await page.evaluate(()=>!still.isConnected && !card.querySelector("#hikvision-video-host canvas")));
     console.log("Pause keeps the decoded frame across updates and resume replaces it with the recording");
+    await page.setViewportSize({width:340,height:850});
+    await page.evaluate(()=>scroller.style.width="340px");
+    await page.evaluate(()=>{
+      window.dashboardCalls=[];
+      card._hass.callWS=async msg=>{
+        dashboardCalls.push(msg);
+        if (msg.type.endsWith("/diagnostics")) return {clock_seconds:1.4,search:"Clips found"};
+        return {day:msg.day,start:1797240000,end:1797326400,windows:[[1797250000,1797260000]],
+          motion:{total:1,events:[{time:1797253210,playback:1797253200}]},
+          sentinel:{total:1,events:[{time:1797253211,playback:1797253211,label:"dog_bark",confidence:0.83}]}};
+      };
+    });
+    await page.click("#hc-more");
+    await page.click("#hc-health");
+    await page.click("#hc-run-check");
+    await page.waitForFunction(()=>card.querySelector(".hc-health").innerText.includes("Clips found"));
+    assert.ok(await page.locator(".hc-health").evaluate(el=>el.scrollWidth<=el.clientWidth+1),"Health overflow");
+    assert.match(await page.locator(".hc-health").innerText(),/1\.4 s/);
+    await page.click("#hc-health-close");
+    await page.click("#hc-events");
+    await page.waitForSelector("[data-open-event]");
+    assert.ok(await page.locator('[aria-label="Event centre"]').evaluate(el=>el.scrollWidth<=el.clientWidth+1),"Events overflow");
+    await page.selectOption('[data-filter="kind"]',"Sound");
+    assert.match(await page.locator(".hc-activity").innerText(),/dog bark 83%/);
+    await page.locator("[data-save-event]").first().click();
+    await page.selectOption('[data-filter="kind"]',"Saved");
+    assert.equal(await page.locator("[data-open-event]").count(),1);
+    assert.ok(await page.evaluate(()=>dashboardCalls.every(m=>!m.recordings)));
+    await page.click("#hc-event-back");
+    await page.click("#hc-more");
+    await page.click("#hc-load-strip");
+    await page.waitForSelector("[data-marker]");
+    assert.equal(await page.locator("[data-marker]").count(),2);
+    assert.ok(await page.locator(".hc-play").evaluate(el=>el.scrollWidth<=el.clientWidth+1),"Recording timeline overflow");
+    await page.selectOption("#hc-event-lead","5");
+    await page.click("[data-marker].audio");
+    await page.waitForFunction(()=>seekCalls.at(-1)?.data?.timestamp===new Date(1797253206000).toISOString());
+    console.log("Health, diagnostics, event grouping, bookmarks and marker playback passed");
     assert.deepEqual(errors,[]);
   } finally {
     await browser.close();

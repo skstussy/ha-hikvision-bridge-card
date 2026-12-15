@@ -6,7 +6,7 @@
 
 View a single camera or a live grid in Home Assistant. Move a PTZ camera inside the video, find a recording, inspect alarms and select microphones for Audio Sentinel. Use the **full card** for all tools or a **mini card** for a compact live view.
 
-[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b15 notes](RELEASE-1.7.0b15.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
+[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b16 notes](RELEASE-1.7.0b16.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
 
 ## Install with HACS
 
@@ -14,7 +14,7 @@ View a single camera or a live grid in Home Assistant. Move a PTZ camera inside 
 2. Search HACS for **HA Hikvision Bridge Card**. If missing, add [this repository](https://github.com/skstussy/ha-hikvision-bridge-card) as a **Dashboard** repository using [Custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/). Download the card.
 3. Hard-refresh the dashboard. Add a manual card and paste a configuration below. Keep recorder URLs and passwords out of the YAML.
 
-**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b15` with bridge `1.2.0b12`.
+**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b16` with bridge `1.2.0b13`.
 
 ### Manual installation
 
@@ -80,6 +80,14 @@ The visual editor preserves custom camera lists. Existing `lens_stop_safeguard` 
 
 ## Using the full card
 
+**System health.** Open **More → System health** to see available cameras, device response time, last poll, alarm stream, disk status, audio freshness and Sentinel load. Connection changes are local to this card session. For a visible single live player, the card checks video progress every five seconds. After 20 seconds without progress it retries up to three times with increasing delays. A minute of sustained progress restores the retry budget. Use **Retry** to try manually. Snapshot mode, playback, paused video and the grid are excluded.
+
+**Diagnostics.** Administrators can select **Run diagnostics** to compare the recorder clock with Home Assistant and search the selected channel for clips from the last hour. A recorder clock without a time zone appears as unavailable. The checks use existing video and audio state and never enable a microphone. **Download sanitized report** exports version numbers and check results without camera names, addresses, stream URLs or raw errors.
+
+**Event centre.** Under **More → Event centre**, choose a Home Assistant calendar day and filter by camera, event type or minimum sound confidence. The 10-second grouping applies separately to each camera. **Refresh** reads a new snapshot. Alarm messages come from the current connection and system changes from this card session. Motion and sound use the last 30 calendar days with up to 512 recent details per type per camera per day here. **Save** marks events in this card session. **Export CSV** includes all filtered rows with camera names and UTC timestamps, so treat it as private.
+
+**Recording day.** In **Playback**, choose **Load timeline** to query the NVR without changing its source. Choose a zoom level, drag to seek or select a motion or sound marker. Previous and next navigate events. A 10-second lead is the default and can be changed for the timeline and event centre. The day uses Home Assistant time and labels use browser time. Playback still changes the shared camera source. A marker records an event and does not guarantee that footage exists.
+
 **Cameras and grid.** Search the camera list by name or channel. The four-square button between the arrows opens the grid. Select a tile to give it priority, then press the button again to return to that feed. The speaker plays only the primary camera. A saved camera marked **Not loaded** needs a working Home Assistant entity before it can be selected.
 
 **Optional Channel Zero.** For a compatible recorder, enable **Expose Channel Zero camera (001)** in the bridge options and choose **Grid video source → Channel Zero** in the full card editor. The single muted stream shows the entire NVR mosaic, including any cameras omitted from the card. Only use it where viewers may see every feed. Match the tile order to the recorder, then select a tile to open its individual live stream.
@@ -111,7 +119,9 @@ Search or combine severity and category filters. Select an event for its details
 
 ### Sound preferences and history
 
-With a compatible bridge, open **Sentinel → Choose sounds**. Search and select labels, then press **Save sounds**. There are 30 default categories and 30 additional options. **Restore defaults** resets the selection when you save. Sounds apply to all selected microphones on that recorder. Saving sounds leaves listening on or off as it was.
+With a compatible bridge, open **Sentinel → Choose sounds**. Search and select labels, then press **Save sounds**. There are 30 default categories and 30 additional options. **Restore defaults** resets the selection when you save. The recorder list applies to cameras without an override. Saving sounds leaves listening on or off as it was.
+
+**Sentinel → Camera sounds** edits the selected camera. Start with the indoor or outdoor preset or choose individual sounds. Set an optional confidence percentage from 1 to 100 per sound. Blank fields follow the camera threshold. Expand **Copy to other cameras** to apply the same settings to additional channels. Use **Use recorder settings** to remove the override.
 
 Select a microphone and open **30-day history**. Each count represents a Sentinel notification event. Select a day to review its labels and confidence scores and start available recordings ten seconds before an event. The most recent 512 details per day per camera are available, with full daily totals. A dash means no data. History begins with the updated bridge.
 
