@@ -156,6 +156,33 @@ test("playback distinguishes recording selection from actual decoded video", () 
   assert.equal(status({},{...video,error:{}}),"Recording unavailable");
 });
 
+test("a decoded paused recording starts once per source, with manual retry for autoplay blocks", async () => {
+  const {card}=setup();
+  let attempts=0;
+  const video={readyState:4,videoWidth:1920,paused:true,muted:false,currentSrc:"first",
+    play(){ attempts++; return Promise.reject(new Error("autoplay blocked")); }};
+  card._startRecordingMedia({},video);
+  card._startRecordingMedia({},video);
+  assert.equal(attempts,1);
+  assert.equal(video.muted,true);
+  card._startRecordingMedia({},video,true);
+  assert.equal(attempts,2);
+  video.currentSrc="next";
+  card._startRecordingMedia({},video);
+  assert.equal(attempts,3);
+  await Promise.resolve();
+});
+
+test("recording recovery respects manual pause, incomplete seeks, errors and ended clips", () => {
+  const {card}=setup();
+  let plays=0;
+  const video={readyState:4,videoWidth:1280,paused:true,play(){plays++;}};
+  for(const state of [{paused:true},{requestBusy:true},{seekToken:{}}]) card._startRecordingMedia(state,video,true);
+  for(const attrs of [{paused:false},{readyState:1},{ended:true},{seeking:true},{error:{}}])
+    card._startRecordingMedia({},{...video,...attrs},true);
+  assert.equal(plays,0);
+});
+
 test("Microphone tiles scope levels to one recorder and distinguish silence, stale and missing audio", () => {
   const {card,states,render}=setup();
   const sensor=(id,role,ch,state,attrs={}) => states["sensor."+id]={state,attributes:{
@@ -631,6 +658,21 @@ test("last motion is selected per camera and never inflates alarm coverage",()=>
   assert.ok(html.includes(card.formatDateTimeLocal(stamp).replace("T"," ")));
   assert.doesNotMatch(html,/2024-01/);
   assert.match(html,/1 of 11 alarm states/);
+});
+
+test("motion timeout is distinguishable from an explicit clear or missing stream",()=>{
+  const {card,states}=alarmPanel();
+  const sensor=states["binary_sensor.gate"]={state:"off",attributes:{cleared_by_timeout:true}};
+  const row=()=>card._buildAlarmDashboardData({}, {}, {motion:"binary_sensor.gate"}).cameraAlarmRows[0];
+  assert.equal(row().value,"Idle · 30 s timeout");
+  assert.equal(row().level,"neutral");
+  sensor.state="on";
+  assert.equal(row().value,"Active");
+  sensor.state="unavailable";
+  assert.equal(row().value,"Unavailable");
+  sensor.state="off";
+  sensor.attributes.cleared_by_timeout=false;
+  assert.equal(row().value,"Idle");
 });
 
 test("last motion avoids fabricated times from missing or restored attributes",()=>{

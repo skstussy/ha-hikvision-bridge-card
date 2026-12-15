@@ -414,19 +414,27 @@ async function main() {
       card._videoAccessoryPanel="alarm";
       const ch=card.selectedCamera.channel;
       window.motionCamera=card.selectedCamera.camera_entity;
+      states["binary_sensor.porch_motion"]={state:"on",attributes:{entry_id:"demo",channel:ch,alarm_key:"motion_"+ch}};
       states["sensor.porch_motion"]={state:"6",attributes:{entry_id:"demo",channel:ch,
         bridge_role:"motion_today",more_than_usual:true,typical_by_now:2,sample_days:3,
         motion_days:Array.from({length:30},(_,i)=>({date:new Date(Date.UTC(2026,11,15-i)).toISOString().slice(0,10),
         count:i===0?6:i===1?1:0,complete:i>1}))}};
+      states["sensor.first_motion"]={state:"1",attributes:{
+        ...states["sensor.porch_motion"].attributes,channel:"1",more_than_usual:false}};
       window.seekCalls=[];
       card.hass={...card._hass,states:{...states},callService:async(domain,action,data)=>seekCalls.push({action,data}),
-        callWS:async msg=>({day:msg.day,total:1,offset:0,events:[{time:1797253200,playback:1797253200}]})};
+        callWS:async msg=>({day:msg.day,total:1,offset:0,events:[{time:1797253338,playback:1797253200}]})};
       card.render();
     });
+    assert.ok(await page.locator("ha-icon.hc-motion-icon").count()>0, "active motion badge required");
+    await page.click('[data-motion-camera="0"]');
+    await page.waitForFunction(()=>card.selectedCamera.channel==="1");
+    await page.click('[data-motion-camera="7"]');
+    await page.waitForFunction(()=>card.selectedCamera.camera_entity===motionCamera);
     await page.click('[data-motion-date="2026-12-14"]');
     await page.waitForSelector('[data-motion-play="0"]');
     assert.ok(await page.evaluate(()=>{
-      const panel=card.querySelector(".hc-motion");
+      const panel=card.querySelector("section.hc-motion");
       return panel.scrollWidth<=panel.clientWidth+1 && panel.querySelectorAll("[data-motion-date]").length===30 &&
         panel.textContent.includes("More motion than usual");
     }));
@@ -434,6 +442,33 @@ async function main() {
     assert.deepEqual(await page.evaluate(()=>seekCalls.filter(s=>s.action==="playback_seek")),
       [{action:"playback_seek",data:{entity_id:await page.evaluate(()=>motionCamera),timestamp:new Date(1797253190000).toISOString()}}]);
     console.log("Motion calendar fits at 340px and playback seeks 10 seconds before the selected event");
+    await page.evaluate(()=>{
+      Object.assign(states[motionCamera].attributes,{playback_active:true,
+        playback_requested_time:seekCalls.find(s=>s.action==="playback_seek").data.timestamp});
+      card.hass={...card._hass,states:{...states}};
+    });
+    await page.waitForSelector("#hikvision-video-host test-player",{state:"attached"});
+    await page.evaluate(()=>{
+      // Simulate a nested HA player with decoded frames and blocked autoplay.
+      const player=card.querySelector("#hikvision-video-host test-player");
+      const video=document.createElement("video");
+      let paused=true;
+      window.starts=0;
+      Object.defineProperties(video,{
+        videoWidth:{value:1280},readyState:{value:4},paused:{get:()=>paused},
+        play:{value:()=>{ if (++window.starts===1) return Promise.reject(new Error("blocked"));
+          paused=false; return Promise.resolve(); }}
+      });
+      player.attachShadow({mode:"open"}).append(video);
+    });
+    await page.waitForSelector("#hc-start-recording-video",{state:"visible"});
+    assert.equal(await page.locator("#hik-playback-pause-overlay").isVisible(),false);
+    await page.click("#hc-start-recording-video");
+    await page.waitForFunction(()=>card.querySelector("[data-playback-status]")?.textContent==="Playing recording");
+    assert.equal(await page.evaluate(()=>starts),2);
+    assert.equal(await page.locator("#hik-playback-pause-overlay").isVisible(),true);
+    assert.equal(await page.evaluate(()=>seekCalls.filter(s=>s.action==="playback_seek").length),1);
+    console.log("A blocked recording starts on user gesture without a second recorder seek");
     assert.deepEqual(errors,[]);
   } finally {
     await browser.close();

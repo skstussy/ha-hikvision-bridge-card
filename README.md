@@ -6,7 +6,7 @@
 
 View a single camera or a live grid in Home Assistant. Move a PTZ camera inside the video, find a recording, inspect alarms and select microphones for Audio Sentinel. Use the **full card** for all tools or a **mini card** for a compact live view.
 
-[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b10 notes](RELEASE-1.7.0b10.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
+[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b11 notes](RELEASE-1.7.0b11.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
 
 ## Install with HACS
 
@@ -14,7 +14,7 @@ View a single camera or a live grid in Home Assistant. Move a PTZ camera inside 
 2. Search HACS for **HA Hikvision Bridge Card**. If missing, add [this repository](https://github.com/skstussy/ha-hikvision-bridge-card) as a **Dashboard** repository using [Custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/). Download the card.
 3. Hard-refresh the dashboard. Add a manual card and paste a configuration below. Keep recorder URLs and passwords out of the YAML.
 
-**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b10` with bridge `1.2.0b7`.
+**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b11` with bridge `1.2.0b8`.
 
 ### Manual installation
 
@@ -97,9 +97,9 @@ This example is a 3×3 layout with an empty last cell. Slashes separate rows. Se
 
 **Sentinel.** Open **Sentinel → Choose cameras** as an administrator. Choose microphones and press **Start monitoring** or **Apply selection**. Only **All cameras, including new ones** includes future channels automatically. Select a microphone to view its camera. Detected sounds appear briefly over the matching feed, including mini and grid views. Monitoring runs on Home Assistant with the dashboard closed. Use **Stop Audio Sentinel** to stop it. [Set up notifications](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/audio-sentinel.md).
 
-**Motion history.** In the full card, open **Alarms → Motion today**. Compare all cameras, choose a day in the rolling 30-day calendar and select a detection to play from ten seconds earlier. The card flags unusually busy days once it has three comparable weekdays. This requires a bridge with the Motion today sensor. History starts after installation and recording availability depends on the NVR.
+**Motion history.** In the full card, open **Alarms → Motion today**. Compare all cameras, choose a day in the rolling 30-day calendar and select a detection to play from ten seconds earlier. The card flags unusually busy days once it has three comparable weekdays. This requires a bridge with the Motion today sensor. History starts after installation and recording availability depends on the NVR. If your browser pauses a loaded recording, use **Play video** to start it without sending another seek to the recorder.
 
-**Last motion.** Open **Alarms → Selected camera** to see when the bridge last received an active motion report for that camera. A compatible bridge supplies `last_motion_at` on the Motion Alarm sensor. The time updates on repeated active reports and remains after a clear. Older bridges omit the row. [Set up motion notifications](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/entities.md#set-up-motion-notifications).
+**Last motion.** Open **Alarms → Selected camera** to see when the bridge last received an active motion report for that camera. A compatible bridge supplies `last_motion_at` on the Motion Alarm sensor. The time updates on repeated active reports and remains after a clear. **Idle · 30 s timeout** means the bridge received no further active report for 30 seconds and reset the alarm locally. An explicit stop clears it immediately. Older bridges omit the row. [Set up motion notifications](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/entities.md#set-up-motion-notifications).
 
 **Alarms.** Check the connection, messages received, events applied and reported alarm states. A connected recorder can have unreported inputs. **Awaiting alarm reports** means no states have been reported for the selected camera and recorder yet. Heartbeats show connection activity and have their own count and timestamp. Expand **Recent messages** to inspect up to 50 non-heartbeat notifications across the recorder and see why a message was applied or skipped. The list resets on reconnect. Older bridge versions only provide counters. Storage health comes from a separate poll. [Understanding alarm coverage](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/entities.md).
 

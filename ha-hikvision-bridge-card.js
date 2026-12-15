@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b10";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b11";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -2860,7 +2860,7 @@ _toggleDebugFilter(kind, value) {
       const title = `${channel ? "CH " + channel + " · " : ""}${name}${duplicate ? " · " + cam.camera_entity : ""}`;
       const label = `<span class="hc-number" aria-hidden="true">${escape(channel || "–")}</span>
         <span class="hc-cam-label">${escape(name)}${duplicate ? `<small>${escape(cam.camera_entity)}</small>` : ""}</span>`;
-      const badge = motion ? '<ha-icon class="hc-motion" icon="mdi:motion-sensor" aria-hidden="true"></ha-icon>' : "";
+      const badge = motion ? '<ha-icon class="hc-motion-icon" icon="mdi:motion-sensor" aria-hidden="true"></ha-icon>' : "";
       const status = cam.reason || (motion ? "Motion" : selected ? "Selected" : "Available");
       const attrs = `title="${escape(title)}" aria-label="${escape(title + ", " + status)}"`;
       return {
@@ -4155,6 +4155,10 @@ _buildAlarmDashboardData(globalRefs = {}, dvr = {}, refs = {}, storageSummary = 
   const known = [...observed].filter(id => this.alarmState(id) !== "unavailable").length;
   // Historical data is separate from alarm coverage and the current motion state.
   const motionAttrs = refs.motion && this.getEntity(refs.motion)?.attributes;
+  if (motionAttrs?.cleared_by_timeout === true && !motionAttrs.restored && this.alarmState(refs.motion) === "off") {
+    cameraAlarmRows[0].value = "Idle · 30 s timeout";
+    cameraAlarmRows[0].level = "neutral";
+  }
   if (motionAttrs && !motionAttrs.restored && Object.hasOwn(motionAttrs, "last_motion_at")) {
     const stamp = motionAttrs.last_motion_at;
     const local = typeof stamp === "string" && stamp ? this.formatDateTimeLocal(stamp) : "";
@@ -6619,6 +6623,23 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     return video.readyState >= 3 ? "Playing recording" : "Buffering…";
   }
 
+  _startRecordingMedia(state, video, manual = false) {
+    // HA can mount a fully decoded but paused video after a recording seek.
+    // Try once per source and leave a direct user gesture for autoplay blocks.
+    if (!video || state.paused || state.requestBusy || state.seekToken ||
+        video.error || video.ended || video.seeking || video.readyState < 2 ||
+        !video.videoWidth || typeof video.play !== "function") return;
+    this._recordingStarts ??= new WeakMap();
+    const source = video.currentSrc || "";
+    if (!manual && this._recordingStarts.get(video) === source) return;
+    this._recordingStarts.set(video,source);
+    if (!video.paused) return;
+    if (!this._speakerEnabled) video.muted = true;
+    try {
+      video.play()?.catch?.(() => {}); // The watcher checks actual playback on each tick.
+    } catch {}
+  }
+
   _watchRecording(state, active) {
     window.clearTimeout(this._playbackWatch);
     if (!this.isConnected || this._gridMode || !(active || state.seekToken || state.requestBusy)) return;
@@ -6638,6 +6659,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       const slider = this.querySelector("#hc-timeline");
       if (active && !state.requestBusy && !state.seekToken) {
         const attrs = this.getEntity(this.selectedCamera?.camera_entity)?.attributes || {};
+        this._startRecordingMedia(state,video);
         const position = this._recordingPosition(state,attrs,video);
         if (slider && position != null && !slider.matches(":focus, :active")) {
           slider.value = String(position);
@@ -6653,7 +6675,12 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         const el = this.querySelector(selector);
         if (el && el.textContent !== value) el.textContent = value;
       };
-      set("[data-playback-status]",text);
+      const startVideo = this.querySelector("#hc-start-recording-video");
+      const pause = this.querySelector("#hik-playback-pause-overlay");
+      const needsGesture = text === "Paused" && !state.paused;
+      if (startVideo) startVideo.hidden = !needsGesture;
+      if (pause) pause.hidden = needsGesture;
+      set("[data-playback-status]",needsGesture ? "Video paused · press Play video" : text);
       if (active) set(".hc-feed.recorded",text + (start ? " · Start " + start : ""));
       if (!state.paused) this._playbackWatch = window.setTimeout(refresh,500);
     };
@@ -6693,6 +6720,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       <div class="hc-transport">
         ${action("hik-playback-back-overlay","rewind","−"+jump,{disabled:busy})}
         ${active ? state.paused ? action("hik-playback-resume-overlay","play","Resume",{disabled:busy}) : action("hik-playback-pause-overlay","pause","Pause",{disabled:busy}) : ""}
+        ${active && !state.paused ? '<button type="button" class="hc-action hc-primary" id="hc-start-recording-video" hidden>Play video</button>' : ""}
         ${action("hik-playback-forward-overlay","fast-forward","+"+jump,{disabled:busy})}
         ${action("hik-playback-start-overlay","play-circle-outline",active ? "Go to time" : "Play",{disabled:busy,style:active ? "" : "hc-primary"})}
         ${action("hik-playback-stop-overlay","cctv","Return to live",{style:active ? "hc-primary" : ""})}
@@ -8018,7 +8046,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-shell .hc-view-switch { gap:0; background:var(--hc-layer); border-radius:14px; flex-wrap:nowrap; }
           .hc-shell .hc-view-switch button:not([aria-pressed="true"]) { background:transparent; border-color:transparent; }
           .hc-switch { display:grid; align-items:center; grid-template-columns:auto minmax(0,1fr); gap:10px; }
-          .hc-picker [hidden] { display:none !important; }
+          .hc-picker [hidden], .hc-transport [hidden] { display:none !important; }
           .hc-shell .hc-browse { font-size:13px; padding-inline:10px; }
           .hc-shell .hc-browse[aria-expanded="true"] { border-color:var(--hik-accent); background:var(--hc-tint); }
           .hc-shell .hc-missing { display:flex; align-items:center; gap:4px; width:fit-content; min-height:44px; font:inherit;
@@ -8030,7 +8058,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-picker [aria-pressed="true"] .hc-number { background:var(--hc-ink); color:var(--hc-bg); }
           .hc-cam-label,.hc-cam-label small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
           .hc-cam-label small { display:block; font-weight:400; color:var(--hc-muted); }
-          .hc-shell .hc-picker .hc-motion { --mdc-icon-size:18px; color:var(--hc-warning); flex:none; }
+          .hc-shell .hc-picker .hc-motion-icon { --mdc-icon-size:18px; color:var(--hc-warning); flex:none; }
           .hc-directory { display:grid; gap:10px; margin-top:10px; padding:12px; border-radius:16px;
             border:1px solid var(--hc-line); background:var(--hc-layer); }
           .hc-find { display:flex; align-items:center; gap:8px; flex:1; min-height:44px; padding:0 10px; background:var(--hc-bg);
@@ -8331,7 +8359,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
 
     this.querySelector("#hc-motion-details")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("alarm"));
     const motionPage = this._motionPage;
-    this.querySelector(".hc-motion")?.addEventListener("click", ev => {
+    this.querySelector("section.hc-motion")?.addEventListener("click", ev => {
       const btn = ev.target.closest("button");
       if (!btn || btn.disabled) return;
       const data = btn.dataset;
@@ -8738,6 +8766,11 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       if (playbackActive || playbackState.seekToken) await this.stopPlayback();
       if (this.getPlaybackState() === playbackState) this._playbackOverlayVisible = false;
     }, true));
+    this.querySelector("#hc-start-recording-video")?.addEventListener("click", () => {
+      if (this.getPlaybackState() !== playbackState || !playbackActive) return;
+      const host = this.querySelector("#hikvision-video-host");
+      this._startRecordingMedia(playbackState,this._findNestedSelector(host,"video"),true);
+    });
     this.querySelector("#hik-playback-pause-overlay")?.addEventListener("click", () => this.pausePlayback());
     this.querySelector("#hik-playback-resume-overlay")?.addEventListener("click", () => this._runPlayback(() => this.resumePlayback()));
     this._bindPlaybackSeekHold(this.querySelector("#hik-playback-back-overlay"), -1);
