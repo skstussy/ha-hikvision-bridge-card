@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b7";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b8";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -3604,15 +3604,20 @@ _toggleDebugFilter(kind, value) {
     return this._trackMove(cam, "goto_preset", { preset });
   }
 
+  _connectivity(attrs, sensor) {
+    if (attrs?.online === false || sensor?.state === "off") return false;
+    if (attrs?.online === true || sensor?.state === "on") return true;
+    // Legacy cameras with neither field used the camera entity's availability.
+    return !sensor && attrs?.online === undefined ? true : null;
+  }
+
   isOnline() {
     const cam = this.selectedCamera;
     if (!cam) return false;
     const refs = this.refsForChannel(cam);
     if (!refs.camera || !cam.entry_id || !this._cameraAvailable(this.getEntity(refs.camera))) return false;
     const onlineEntity = refs.online ? this.getEntity(refs.online) : null;
-    if (onlineEntity) return onlineEntity.state === "on";
-    const cameraEntity = refs.camera ? this.getEntity(refs.camera) : null;
-    return !!cameraEntity && !!cam.entry_id && cameraEntity.attributes?.online !== false;
+    return this._connectivity(this.getEntity(refs.camera)?.attributes,onlineEntity) === true;
   }
 
   canPtz() {
@@ -3665,7 +3670,11 @@ syncPlaybackState(cameraAttrs = {}) {
       state.seekToken = null;
     }
   }
-  if (cameraAttrs.playback_active !== true) state.paused = false;
+  if (!cameraAttrs.playback_active || state.recordingStart !== cameraAttrs.playback_requested_time) {
+    state.paused = false;
+    state.pausedAt = null;
+    state.recordingStart = cameraAttrs.playback_requested_time;
+  }
   return state;
 }
 
@@ -3879,8 +3888,31 @@ async stopPlayback() {
   });
 }
 
+_recordingPosition(state, attrs, video = null) {
+  const start = attrs.playback_requested_time || attrs.playback_clip_start_time;
+  const base = Date.parse(start);
+  if (!attrs.playback_active || !Number.isFinite(base)) return null;
+  if (state.paused && state.pausedAt != null) return state.pausedAt;
+  video ??= this._findNestedSelector(this.querySelector?.("#hikvision-video-host"), "video");
+  if (!video || !Number.isFinite(video.currentTime) || video.readyState < 1) return base;
+  // Anchor once per media source. A sliding seekable range moves during playback.
+  this._mediaClocks ??= new WeakMap();
+  let clock = this._mediaClocks.get(video);
+  if (!clock || clock.start !== start || clock.src !== video.currentSrc) {
+    const origin = video.seekable?.length ? video.seekable.start(0) :
+      video.buffered?.length ? video.buffered.start(0) : 0;
+    clock = {start, src:video.currentSrc, origin};
+    this._mediaClocks.set(video,clock);
+  }
+  const pos = base + Math.floor(Math.max(0,video.currentTime - clock.origin)) * 1000;
+  const end = Date.parse(attrs.playback_clip_end_time);
+  return end > base ? Math.min(pos, Math.max(base,end-1000)) : pos;
+}
+
 pausePlayback() {
   const state = this.getPlaybackState();
+  const attrs = this.getEntity(this.selectedCamera?.camera_entity)?.attributes || {};
+  state.pausedAt = this._recordingPosition(state,attrs);
   state.paused = true;
   this._pushDebug("playback", "warn", "playback_paused_locally", "Playback paused in the UI", { requested_time: state.currentTime || "" }, "frontend");
   this.render();
@@ -3888,9 +3920,16 @@ pausePlayback() {
 
 async resumePlayback() {
   const state = this.getPlaybackState();
-  state.paused = false;
+  const pausedAt = state.pausedAt;
+  const confirmed = this.getEntity(this.selectedCamera?.camera_entity)?.attributes?.playback_requested_time;
+  const legacy = !!confirmed && !/(?:Z|[+-]\d\d:?\d\d)$/i.test(confirmed);
   this._pushDebug("playback", "info", "playback_resume_requested", "Requested playback resume", { requested_time: state.currentTime || "" }, "frontend");
-  await this.startPlayback();
+  try {
+    await this.startPlayback(pausedAt == null ? null : new Date(pausedAt).toISOString(),legacy);
+  } catch (error) {
+    if (state.pausedAt === pausedAt && pausedAt != null) state.paused = true;
+    throw error;
+  }
 }
 
 async seekPlayback(direction = 1) {
@@ -3933,9 +3972,10 @@ async seekPlayback(direction = 1) {
   const presetSeconds = Number(state.preset || 1);
   const seconds = Number(direction || 1) * presetSeconds;
   const confirmed = camAttrs.playback_requested_time || camAttrs.playback_clip_start_time;
-  const baseValue = (state.pendingTime && (state.quickInstant || state.currentTime)) || confirmed || state.currentTime || this.formatDateTimeLocal();
+  const position = this._recordingPosition(state,camAttrs);
+  const baseValue = position ?? ((state.pendingTime && (state.quickInstant || state.currentTime)) || confirmed || state.currentTime || this.formatDateTimeLocal());
   // Older integrations return a recorder-local wall time with no offset.
-  const legacyStep = !state.pendingTime && confirmed && !/(?:Z|[+-]\d\d:?\d\d)$/i.test(confirmed);
+  const legacyStep = (position != null || !state.pendingTime) && confirmed && !/(?:Z|[+-]\d\d:?\d\d)$/i.test(confirmed);
   const base = new Date(baseValue);
   if (Number.isNaN(base.getTime())) {
     this._pushTraceDebug("playback", "warn", "playback_seek_skipped", "Playback seek skipped", {
@@ -3961,6 +4001,7 @@ async seekPlayback(direction = 1) {
     snapshot: this._getDebugCameraSnapshot(),
   }, traceId, "frontend");
 
+  if (state.paused) state.pausedAt = base.getTime();
   if (!playbackActive || state.paused) return;
   // The integration supersedes older seeks itself. A delayed Stop/Start
   // could act on another selection or undo the user's explicit Stop.
@@ -5225,7 +5266,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
       classifierEnabled,
       calibrationProfile: attrs.calibration_profile || "balanced",
       calibrationScore: Number(attrs.calibration_score || 0),
-      classifierAccepted: receiving && classifierEnabled && attrs.last_classifier_accepted === true,
+      classifierAccepted: receiving && classifierEnabled && (attrs.classifier_current ?? attrs.last_classifier_accepted) === true,
     };
   }
 
@@ -5508,8 +5549,10 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
         <span>Worker wait <b>${Number(stats.executor_wait_ms)} ms</b></span>
         <span>Resume delay <b>${Number(stats.resume_ms)} ms</b></span>
       </div>` : "";
-    const problem = status.sentinel_status === "model_error" || status.sentinel_status === "retrying";
-    const title = !active ? "Off" : status.sentinel_status === "loading" ? "Loading sound model…" :
+    const cleanup = status.sentinel_status === "cleanup_failed";
+    const stopping = status.sentinel_status === "stopping";
+    const problem = cleanup || status.sentinel_status === "model_error" || status.sentinel_status === "retrying";
+    const title = cleanup ? "Microphone shutdown incomplete" : stopping ? "Stopping…" : !active ? "Off" : status.sentinel_status === "loading" ? "Loading sound model…" :
       status.sentinel_status === "model_error" ? "Model unavailable · retrying" :
       problem ? "Retrying analysis" : `${channels.length} of ${total} listening`;
     const score = Number(last.confidence);
@@ -5522,11 +5565,12 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}) {
           <span role="status" class="hc-state ${problem || (active && missing.length) ? "hc-warn" : active ? "hc-good" : "hc-secondary"}">${title}</span></div>
         ${draft ? "" : `<div class="hc-pair">
         ${selectable ? '<button type="button" class="hc-action" id="hc-mic-edit">Choose cameras</button>' : ""}
-        <button type="button" class="hc-action ${active ? "" : "hc-primary"}" id="hc-sentinel-all" data-enabled="${active}">
+        <button type="button" class="hc-action ${active ? "" : "hc-primary"}" id="hc-sentinel-all" data-enabled="${active || cleanup}" ${stopping ? "disabled" : ""}>
           <ha-icon icon="mdi:${active ? "stop-circle-outline" : "waveform"}"></ha-icon>
-          <span>${active ? "Stop Audio Sentinel" : subset ? "Enable selected cameras" : "Enable for all cameras"}</span></button>
+          <span>${stopping ? "Stopping…" : cleanup && !active ? "Retry stop" : active ? "Stop Audio Sentinel" : subset ? "Enable selected cameras" : "Enable for all cameras"}</span></button>
         </div>`}
       </div>
+      ${cleanup ? '<div class="hc-warn" role="alert">A microphone could still be active. Retry stopping Audio Sentinel.</div>' : ""}
       ${draft ? this._renderMicPicker(draft,active) : `
       <div class="hc-row hc-secondary">
         <span>${subset ? `${status.sentinel_channels.length} selected · ` : ""}${active ? "Select a microphone to view its camera. The marker shows peak level." :
@@ -6132,18 +6176,20 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       const onlineEntity = this.getEntity(this.findEntityForChannel(gridCam.channel, "online", gridCam));
       const motionActive = motionEntity?.state === "on";
       const attrs = this.getEntity(gridCam.camera_entity)?.attributes;
-      const online = onlineEntity ? onlineEntity.state === "on" : attrs?.online !== false;
+      const online = this._connectivity(attrs,onlineEntity);
+      const recording = attrs?.playback_active === true;
       const name = this.escapeHtml(gridCam.name || `Camera ${gridCam.channel}`);
       const channel = this.escapeHtml(String(gridCam.channel).padStart(2, "0"));
-      const label = `CH ${channel} · ${name}${motionActive ? ", Motion" : ""}${online ? "" : ", Offline"}`;
+      const label = `CH ${channel} · ${name}${recording ? ", Recording playback" : ""}${motionActive ? ", Motion" : ""}${online === null ? ", Connectivity unknown" : online ? "" : ", Offline"}`;
       return `
         <div class="hik-grid-tile ${focused ? "focused" : "secondary"} ${motionActive ? "motion" : ""}" data-grid-focus="${this.escapeHtml(this._cameraKey(gridCam))}" title="${label}" aria-label="${label}" aria-pressed="${focused}" role="button" tabindex="0">
           <div class="hik-grid-media-host" id="hik-grid-host-${this.escapeHtml(this._cameraKey(gridCam))}"></div>
-          ${online && !attrs?.playback_active ? this._soundCaption(gridCam) : ""}
+          ${recording ? '<span class="hc-grid-recorded">Playback</span>' : online ? this._soundCaption(gridCam) : ""}
           <div class="hc-tile-label"><strong>${channel}</strong><span>${name}</span>
             ${focused && this._gridManualFocusUntil > Date.now() ? '<ha-icon icon="mdi:lock" title="Locked"></ha-icon>' : ""}
             ${motionActive ? '<ha-icon icon="mdi:motion-sensor"></ha-icon>' : ""}
-            ${!online ? '<ha-icon icon="mdi:lan-disconnect"></ha-icon>' : ""}</div>
+            ${online === null ? '<ha-icon icon="mdi:help-circle-outline" title="Connectivity unknown"></ha-icon>' :
+              !online ? '<ha-icon icon="mdi:lan-disconnect"></ha-icon>' : ""}</div>
         </div>`;
     };
     return `
@@ -6305,7 +6351,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       </div>`;
     const settings = `<section class="hc-sheet hc-controls" aria-label="Camera controls">
       <div class="hc-row"><strong>Camera controls</strong>
-       <span role="status" class="hc-secondary" data-hc-motion>${locked ? (online ? "Returning…" : "Offline") : pending ? "Moving…" :
+       <span role="status" class="hc-secondary" data-hc-motion>${locked ? (online === null ? "Connectivity unknown" : online ? "Returning…" : "Offline") : pending ? "Moving…" :
         uncertain ? "Check position" : this.config.show_position_info === false ? "" :
         `Pan ${state.pan} · Tilt ${state.tilt} · Zoom ${state.zoom}`}</span></div>
       <div class="hc-control-body speed-${this.escapeHtml(placement)}">
@@ -6370,6 +6416,18 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
         return;
       }
       const video = active ? this._findNestedSelector(host,"video") : null;
+      const slider = this.querySelector("#hc-timeline");
+      if (active && !state.requestBusy && !state.seekToken) {
+        const attrs = this.getEntity(this.selectedCamera?.camera_entity)?.attributes || {};
+        const position = this._recordingPosition(state,attrs,video);
+        if (slider && position != null && !slider.matches(":focus, :active")) {
+          slider.value = String(position);
+          const stamp = this.formatDateTimeLocal(position).replace("T"," ");
+          slider.setAttribute("aria-valuetext",stamp);
+          const label = this.querySelector('output[for="hc-timeline"]');
+          if (label && label.textContent !== stamp) label.textContent = stamp;
+        }
+      }
       let text = this._recordingStatus(state,active,video);
       if (active && !video && host.querySelector("[data-video-retry]")) text = "Recording unavailable";
       const set = (selector,value) => {
@@ -6386,7 +6444,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
   _renderRecording(attrs, state, choices, active) {
     const start = Date.parse(attrs.playback_clip_start_time);
     const end = Date.parse(attrs.playback_clip_end_time);
-    const selected = Date.parse(attrs.playback_requested_time || attrs.playback_clip_start_time || state.currentTime);
+    const selected = (state.paused ? state.pausedAt : null) ?? Date.parse(attrs.playback_requested_time || attrs.playback_clip_start_time || state.currentTime);
     const timeline = active && Number.isFinite(start) && Number.isFinite(end) && end - start >= 1000;
     const cursor = Math.max(start, Math.min(end - 1000, Number.isFinite(selected) ? selected : start));
     const clock = n => this.escapeHtml(this.formatDateTimeLocal(n).replace("T", " "));
@@ -6558,7 +6616,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     const playbackCapability = this._resolvePlaybackCapability(storage, dvr, camAttrs);
     const storagePanelSupported = this._canShowStoragePanel(storage, dvr, camAttrs);
     const playbackPanelSupported = playbackCapability.controlsEnabled;
-    const online = onlineEntity ? onlineEntity.state === "on" : camAttrs.online !== false;
+    const online = this._connectivity(camAttrs,onlineEntity);
+    const connectionLabel = online === null ? "Connectivity unknown" : online ? "Online" : "Offline";
     const ptz = ptzEntity ? ptzEntity.state === "on" : camAttrs.ptz_supported === true;
     const speed = Math.min(100, Math.max(1, Number(this.config.speed) || 50));
     const configuredStreamMode = this._normalizeConfiguredStreamMode(this.config.stream_mode);
@@ -6606,7 +6665,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
     ];
     const cameraInfoControlRows = [
       ["Stream state", streamEntity?.state || cameraEntity?.state || "-"],
-      ["Online", online ? "Connected" : "Offline"],
+      ["Online", online ? "Connected" : connectionLabel],
       ["Current mode", videoMethod || "-"],
       ["Profile", streamProfileLabel],
       ["Control method", ptzMode || "-"],
@@ -6614,8 +6673,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
       ["PTZ implementation", ptzImplementation || "-"],
       ["PTZ unsupported reason", ptzUnsupportedReason || "-"],
     ];
-    const cameraInfoBadgeClass = online ? "is-clear" : "is-alert";
-    const cameraInfoBadgeLabel = online ? "connected" : "offline";
+    const cameraInfoBadgeClass = online === null ? "" : online ? "is-clear" : "is-alert";
+    const cameraInfoBadgeLabel = online ? "connected" : connectionLabel.toLowerCase();
 
     if (this.config.show_alarm_dashboard === false && this._videoAccessoryPanel === "alarm") this._videoAccessoryPanel = "";
     if (this.config.show_camera_info === false && this._videoAccessoryPanel === "camera_info") this._videoAccessoryPanel = "";
@@ -7708,6 +7767,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
           .hc-shell .hc-recent button { flex:1 0 auto; font-size:13px; min-height:44px; padding:6px 8px; }
           .hc-shell .hik-grid-tile .hc-tile-label { position:absolute; inset:auto 0 0; display:flex; align-items:center;
             padding:18px 8px 6px; gap:6px; color:white; font-size:12px; background:linear-gradient(transparent,rgba(0,0,0,.84)); pointer-events:none; }
+          .hc-grid-recorded { position:absolute; z-index:2; top:4px; left:4px; padding:3px 5px;
+            background:#853011; color:white; font-size:clamp(10px,1vw,13px); font-weight:700; border-radius:5px; pointer-events:none; }
           .hc-tile-label strong { font-variant-numeric:tabular-nums; flex:none; }
           .hc-tile-label ha-icon { color:#ffcc72; --mdc-icon-size:17px; flex:none; }
           .hc-tile-label span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -7741,7 +7802,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
                 ${showTitleBar && customTitle ? `<div class="hc-secondary">${this.escapeHtml(customTitle)}</div>` : ""}
                 <div class="hc-title">
                   ${showTitleBar ? `<strong>${this.escapeHtml(cameraName)}</strong>` : ""}
-                  ${showStatusPillsRow ? `<span class="hc-state ${online ? "hc-good" : "hc-warn"}">${online ? "Online" : "Offline"}</span>` : ""}
+                  ${showStatusPillsRow ? `<span class="hc-state ${online ? "hc-good" : "hc-warn"}">${connectionLabel}</span>` : ""}
                 </div>
                 ${showStatusPillsRow ? `<div class="hc-secondary hc-meta">
                   <span>CH ${this.escapeHtml(cameraInfoChannel.padStart(2,"0"))}</span>
@@ -7790,7 +7851,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
                   ${!this._gridMode && !emptyPlayback ? `
                     <div class="hc-feed ${playbackActive ? "recorded" : online ? "live" : "offline"}">
                       ${playbackActive ? `${this._recordingStatus(playbackState,true)} · Start ${this.escapeHtml(this._playbackTickerText().replace("T"," ") || "unknown")}` :
-                        !online ? "Offline" : streamMode === "snapshot" ? "Snapshot" : "Live"}
+                        !online ? connectionLabel : streamMode === "snapshot" ? "Snapshot" : "Live"}
                     </div>` : ""}
                   ${!this._gridMode && (playbackState.requestBusy || playbackState.seekToken?.settled) ? `
                     <div class="hc-seeking" role="status">${this._recordingStatus(playbackState,playbackActive)}
@@ -7812,7 +7873,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false) {
               ${this.config.show_audio_sentinel !== false ? action("hc-audio","waveform","Sentinel",{active:pane==="audio_console"}) : ""}
               ${action("hc-more","dots-horizontal","More",{active:!!this._debugOverlayOpen || (!!this._videoAccessoryPanel && pane!=="alarm" && (pane!=="audio_console" || this.config.show_audio_sentinel === false))})}
             </div>
-            ${!online && !this._gridMode ? `<div class="hc-row hc-warning" role="status">Camera offline
+            ${online === false && !this._gridMode ? `<div class="hc-row hc-warning" role="status">Camera offline
               <button type="button" class="hc-action" data-video-retry>Retry</button></div>` : ""}
             ${showStatusPillsRow && pane !== "alarm" && (alarms.activeCount || alarms.partial) ? `
               <div role="status" class="hc-row hc-notice ${alarms.activeCount ? "hc-alert" : "hc-secondary"}">

@@ -642,3 +642,112 @@ test("all clear requires explicit inventory and fresh off reports",()=>{
   delete stream.attributes.alarm_inventory_available;
   assert.doesNotMatch(render(),/All clear/);
 });
+
+// Stable release checks for playback, recorder connectivity and Sentinel cleanup.
+function recordingFixture() {
+  const context = setup();
+  const {card,attrs} = context;
+  Object.assign(attrs, {playback_active:true, playback_requested_time:"2026-08-01T12:00:00Z",
+    playback_clip_start_time:"2026-08-01T12:00:00Z", playback_clip_end_time:"2026-08-01T12:05:00Z"});
+  const state = card.syncPlaybackState(attrs);
+  state.preset = 5;
+  const video = {currentTime:30, readyState:4, seekable:{length:1,start:()=>0}};
+  card._findNestedSelector = () => video;
+  card.render = () => {};
+  return {...context,video,state};
+}
+
+test("a forward jump uses the playhead even with an unsubmitted time edit", async () => {
+  const {card,state,calls} = recordingFixture();
+  state.currentTime = state.pendingTime = "2026-08-01T12:03:00";
+  await card.seekPlayback(1);
+  assert.equal(calls[0].timestamp,"2026-08-01T12:00:35.000Z");
+});
+
+test("resume restores the media position captured before detaching the player", async () => {
+  const {card,video,calls} = recordingFixture();
+  card.pausePlayback();
+  video.currentTime = 0;
+  await card.resumePlayback();
+  assert.equal(calls[0].timestamp,"2026-08-01T12:00:30.000Z");
+});
+
+test("a paused backward jump remains local until resume", async () => {
+  const {card,calls} = recordingFixture();
+  card.pausePlayback();
+  await card.seekPlayback(-1);
+  assert.equal(calls.length,0);
+  await card.resumePlayback();
+  assert.equal(calls[0].timestamp,"2026-08-01T12:00:25.000Z");
+});
+
+test("buffering and a sliding seekable range retain the original media origin", async () => {
+  const {card,video,state,attrs,calls} = recordingFixture();
+  video.currentTime = 120;
+  video.seekable.start = () => 120;
+  card._recordingPosition(state,attrs,video);
+  video.currentTime = 150.25;
+  video.readyState = 2;
+  video.seekable.start = () => 135;
+  await card.seekPlayback(1);
+  assert.equal(calls[0].timestamp,"2026-08-01T12:00:35.000Z");
+});
+
+test("pause near a recording boundary respects the end and original time offset", async () => {
+  const {card,video,attrs,calls} = recordingFixture();
+  attrs.playback_requested_time = "2026-08-01T14:00:00+02:00";
+  card.syncPlaybackState(attrs);
+  video.currentTime = 301;
+  card.pausePlayback();
+  await card.resumePlayback();
+  assert.equal(calls[0].timestamp,"2026-08-01T12:04:59.000Z");
+});
+
+test("a new recording from another client clears the old pause position", () => {
+  const {card,attrs,state} = recordingFixture();
+  card.pausePlayback();
+  attrs.playback_requested_time = "2026-08-01T12:02:00Z";
+  card.syncPlaybackState(attrs);
+  assert.equal(state.pausedAt,null);
+  assert.equal(state.paused,false);
+});
+
+test("grid tiles distinguish recording playback visually and for a screen reader", () => {
+  const {card,attrs} = setup();
+  attrs.playback_active = true;
+  const grid = card._renderGridView();
+  assert.match(grid,/aria-label="[^"]*Recording playback/);
+  assert.match(grid,/class="hc-grid-recorded">Playback/);
+  attrs.playback_active = false;
+  assert.doesNotMatch(card._renderGridView(),/Recording playback|hc-grid-recorded/);
+});
+
+test("unknown connectivity is distinct from an outage and cannot authorize movement", () => {
+  const {card,attrs,states,render} = setup();
+  attrs.online = null;
+  states["binary_sensor.a_camera_1_online"] = {state:"unknown",attributes:{entry_id:"A",channel:"1"}};
+  const view = render();
+  assert.match(view,/Connectivity unknown/);
+  assert.doesNotMatch(view,/Camera offline/);
+  assert.match(card._renderGridView(),/Connectivity unknown/);
+  assert.equal(card.canPtz(),false);
+  assert.equal(card._connectivity({online:true},{state:"off"}),false);
+  assert.equal(card._connectivity({online:false},{state:"on"}),false);
+  assert.equal(card._connectivity({online:true},{state:"unavailable"}),true);
+});
+
+test("a failed Sentinel stop offers a stop retry instead of starting monitoring", () => {
+  const {card} = setup();
+  const view = card._renderRecorderAudio({sentinel_enabled:false,sentinel_status:"cleanup_failed"});
+  assert.match(view,/Microphone shutdown incomplete/);
+  assert.match(view,/id="hc-sentinel-all" data-enabled="true"/);
+  assert.match(view,/Retry stop/);
+});
+
+test("historical classifier results do not look active after their deadline", () => {
+  const {card,states} = setup();
+  states["sensor.tap"] = {state:"running",attributes:{
+    native_stream_last_audio:new Date().toISOString(),classifier_enabled:true,
+    last_classifier_accepted:true,classifier_current:false}};
+  assert.equal(card._getAudioSentinelState({audioStreamStatus:"sensor.tap"}).classifierAccepted,false);
+});
