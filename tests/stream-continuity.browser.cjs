@@ -135,6 +135,82 @@ async function main() {
     console.log("Grid survives a mid-click update, fits all feeds, and returns to the selected camera");
     await page.click("#hik-overlay-cycle-next");
     await page.waitForSelector('#hikvision-video-host test-player[data-camera="camera.demo_camera_1"]',{state:"attached"});
+    // Use a browser-generated local video track, without camera hardware or a network.
+    await page.evaluate(()=>{
+      states["camera.demo_zero"]={state:"idle",attributes:{entry_id:"demo",bridge_role:"channel_zero",stream_id:"001"}};
+      const base=window.loadCardHelpers;
+      window.originalHelpers=base;
+      window.loadCardHelpers=async()=>({
+        async createCardElement(config) {
+          const player=(await base()).createCardElement(config);
+          if(config.entity==="camera.demo_zero"){
+            const video=document.createElement("video");
+            const canvas=document.createElement("canvas");
+            canvas.width=640;
+            canvas.height=360;
+            const ctx=canvas.getContext("2d");
+            video.srcObject=canvas.captureStream(5);
+            video.autoplay=true;
+            video.muted=true;
+            video.style.width="100%";
+            player.attachShadow({mode:"open"}).appendChild(video);
+            ctx.fillRect(0,0,640,360);
+            window.zeroVideo=video;
+          }
+          return player;
+        }
+      });
+      card.setConfig({grid_source:"channel_zero",channel_zero_layout:"1,2,3/4,5,6/7,8,0"});
+      update();
+    });
+    await toggle.click();
+    await page.waitForFunction(()=>window.zeroVideo?.readyState>=2 && !zeroVideo.paused,null,{timeout:5000});
+    assert.equal(await page.locator("test-player").count(),1);
+    assert.equal(await page.locator("[data-zero-camera]").count(),8);
+    const stable=await page.evaluate(()=>{
+      const first=card.querySelector("test-player");
+      states["camera.demo_camera_5"].attributes.friendly_name="New yard";
+      update();
+      return {same:first===card.querySelector("test-player"),count:card.cameras.length,muted:zeroVideo.muted};
+    });
+    assert.deepEqual(stable,{same:true,count:8,muted:true});
+    for (const w of [320,517,1000]) {
+      assert.ok(await page.evaluate(width=>{
+        scroller.style.width=width+"px";
+        const frame=card.querySelector(".hc-zero-frame").getBoundingClientRect();
+        return frame.width>0 && frame.height>0 && [...card.querySelectorAll("[data-zero-camera]")].every(el=>{
+          const b=el.getBoundingClientRect();
+          return b.width>0 && b.height>0 && b.left>=frame.left-1 && b.right<=frame.right+1 && b.bottom<=frame.bottom+1;
+        });
+      },w));
+    }
+    await page.getByRole("button",{name:/Open channel 2 ·/}).click({timeout:3000});
+    await page.waitForSelector('#hikvision-video-host test-player[data-camera="camera.demo_camera_2"]',{state:"attached",timeout:3000});
+    await toggle.click();
+    await page.waitForSelector('#hik-channel-zero test-player',{state:"attached",timeout:3000});
+    await page.locator("[data-grid-switch]").click();
+    await page.waitForFunction(()=>card.querySelectorAll("#hik-grid-view test-player").length===8,null,{timeout:3500});
+    await page.locator("[data-grid-switch]").click();
+    await page.waitForSelector('#hik-channel-zero test-player',{state:"attached",timeout:3000});
+    await page.waitForFunction(()=>window.zeroVideo?.readyState>=2 && !zeroVideo.paused,null,{timeout:5000});
+    await page.waitForFunction(()=>card._zeroPlayer?.media===window.zeroVideo,null,{timeout:3000});
+    await page.evaluate(()=>{zeroVideo.dispatchEvent(new Event("error"));});
+    await page.waitForFunction(()=>card.querySelectorAll("#hik-grid-view test-player").length===8,null,{timeout:3500});
+    assert.match(await page.locator(".hc-grid-title").innerText(),/Channel Zero video unavailable/);
+    await page.locator("[data-grid-switch]").click();
+    await page.waitForSelector('#hik-channel-zero test-player',{state:"attached",timeout:3000});
+    await page.evaluate(()=>{states["camera.demo_zero"].state="unavailable"; update();});
+    await page.waitForFunction(()=>card.querySelectorAll("#hik-grid-view test-player").length===8,null,{timeout:3500});
+    await toggle.click();
+    await page.evaluate(()=>{
+      window.loadCardHelpers=window.originalHelpers;
+      delete states["camera.demo_zero"];
+      card.setConfig({controls_mode:"toggle"});
+      update();
+    });
+    await page.click("#hik-overlay-cycle-prev");
+    await page.waitForSelector('#hikvision-video-host test-player[data-camera="camera.demo_camera_1"]',{state:"attached",timeout:3500});
+    console.log("Channel Zero single player, tile selection, manual and automatic fallbacks passed");
     await page.click("#hik-overlay-playback-toggle");
     await page.click("#hc-ago-15");
     await page.evaluate(()=>{ for (let i=0;i<5;i++) update(); });
@@ -331,6 +407,33 @@ async function main() {
     await page.click('.hik-mini-camera-pill[data-cam="7"]');
     assert.equal(await page.evaluate(()=>card.selectedCamera.channel),"8");
     console.log("All eight mini buttons fit and the last channel can be selected");
+    await page.setViewportSize({width:340,height:850});
+    await page.evaluate(() => {
+      scroller.style.width="340px";
+      card.setConfig({card_mode:"full",show_alarm_dashboard:true,show_playback_panel:true});
+      card._videoAccessoryPanel="alarm";
+      const ch=card.selectedCamera.channel;
+      window.motionCamera=card.selectedCamera.camera_entity;
+      states["sensor.porch_motion"]={state:"6",attributes:{entry_id:"demo",channel:ch,
+        bridge_role:"motion_today",more_than_usual:true,typical_by_now:2,sample_days:3,
+        motion_days:Array.from({length:30},(_,i)=>({date:new Date(Date.UTC(2026,11,15-i)).toISOString().slice(0,10),
+        count:i===0?6:i===1?1:0,complete:i>1}))}};
+      window.seekCalls=[];
+      card.hass={...card._hass,states:{...states},callService:async(domain,action,data)=>seekCalls.push({action,data}),
+        callWS:async msg=>({day:msg.day,total:1,offset:0,events:[{time:1797253200,playback:1797253200}]})};
+      card.render();
+    });
+    await page.click('[data-motion-date="2026-12-14"]');
+    await page.waitForSelector('[data-motion-play="0"]');
+    assert.ok(await page.evaluate(()=>{
+      const panel=card.querySelector(".hc-motion");
+      return panel.scrollWidth<=panel.clientWidth+1 && panel.querySelectorAll("[data-motion-date]").length===30 &&
+        panel.textContent.includes("More motion than usual");
+    }));
+    await page.click('[data-motion-play="0"]');
+    assert.deepEqual(await page.evaluate(()=>seekCalls.filter(s=>s.action==="playback_seek")),
+      [{action:"playback_seek",data:{entity_id:await page.evaluate(()=>motionCamera),timestamp:new Date(1797253190000).toISOString()}}]);
+    console.log("Motion calendar fits at 340px and playback seeks 10 seconds before the selected event");
     assert.deepEqual(errors,[]);
   } finally {
     await browser.close();

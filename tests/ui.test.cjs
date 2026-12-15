@@ -595,6 +595,167 @@ function alarmPanel(ports=["1","2","3","4"]) {
   return {...fixture,stream};
 }
 
+test("heartbeat-only input reports connection health without claiming alarm coverage",()=>{
+  const {render,stream}=alarmPanel();
+  Object.assign(stream.attributes,{alarm_messages_received:12,alarm_heartbeats:12,
+    alarm_last_heartbeat:"2026-12-15T12:01:04Z",alarm_events_applied:0,alarm_events_ignored:0,alarm_recent_messages:[]});
+  const html=render();
+  assert.match(html,/Last heartbeat/);
+  assert.match(html,/Events ignored/);
+  assert.match(html,/Only heartbeats received/);
+  assert.match(html,/0 of 11 alarm states/);
+  assert.doesNotMatch(html,/Channel not found|All clear/);
+});
+
+test("alarm history excludes heartbeat placeholders but keeps genuine camera reports",()=>{
+  const {card}=alarmPanel();
+  const html=card._renderAlarmMessages({alarm_messages_received:2,alarm_recent_messages:[
+    {type:"videoloss",channel:"0",state:"inactive",result:"unknown_channel"},
+    {type:"videoLoss",channel:"1",state:"inactive",result:"applied"}
+  ]});
+  assert.match(html,/1 of 1/);
+  assert.match(html,/videoLoss · CH 1/);
+  assert.doesNotMatch(html,/Channel not found|CH 0/);
+});
+
+test("last motion is selected per camera and never inflates alarm coverage",()=>{
+  const {card,states,stream,render}=alarmPanel();
+  const stamp="2026-12-15T12:00:02+00:00";
+  stream.attributes.last_event_type="disk_full";
+  stream.attributes.last_event_at="2026-12-15T12:01:01+00:00";
+  const attrs={entry_id:"A",channel:"1",alarm_key:"motion_1",last_motion_at:stamp};
+  states["binary_sensor.gate"]={state:"off",attributes:attrs};
+  states["binary_sensor.other"]={state:"on",attributes:{...attrs,channel:"2",alarm_key:"motion_2",last_motion_at:"2024-01-01T00:00:00Z"}};
+  const html=render();
+  assert.match(html,/Last motion/);
+  assert.ok(html.includes(card.formatDateTimeLocal(stamp).replace("T"," ")));
+  assert.doesNotMatch(html,/2024-01/);
+  assert.match(html,/1 of 11 alarm states/);
+});
+
+test("last motion avoids fabricated times from missing or restored attributes",()=>{
+  const {card,states}=alarmPanel();
+  const e=states["binary_sensor.gate"]={state:"on",attributes:{}};
+  const history=()=>card._buildAlarmDashboardData({}, {}, {motion:"binary_sensor.gate"})
+    .cameraAlarmRows.find(row=>row.name==="Last motion");
+  assert.equal(history(),undefined);
+  for(const stamp of [null,"","invalid"]){
+    e.attributes.last_motion_at=stamp;
+    assert.equal(history().value,"No report");
+  }
+  e.attributes={restored:true,last_motion_at:"2026-12-15T13:12:00Z"};
+  assert.equal(history(),undefined);
+});
+
+function motionPanel() {
+  const setup = alarmPanel();
+  const {states}=setup;
+  states["sensor.gate_total"]={state:"5",attributes:{entry_id:"A",channel:"1",bridge_role:"motion_today",
+    sample_days:3,typical_by_now:2,more_than_usual:true,
+    motion_days:[{date:"2026-12-15",count:5,complete:true},{date:"2026-12-14",count:0,complete:true},
+      {date:"2026-12-13",count:null,complete:false},{date:"2026-12-12",count:1,complete:false}]}};
+  return setup;
+}
+
+test("motion calendar distinguishes zeros, missing data and incomplete days",()=>{
+  const {render,states}=motionPanel();
+  const html=render();
+  assert.match(html,/More motion than usual/);
+  assert.match(html,/0 detections/);
+  assert.match(html,/No data/);
+  assert.match(html,/1 detection · Partial/);
+  assert.match(html,/data-motion-date="2026-12-15"/);
+  states["sensor.gate_total"].attributes.restored=true;
+  assert.doesNotMatch(render(),/hc-motion-days/);
+});
+
+test("motion history discards late results and refuses cross-camera replay", async()=>{
+  const {card,states,render,calls}=motionPanel();
+  render();
+  const cam=card.selectedCamera;
+  let resolve;
+  card._hass.callWS=()=>new Promise(r=>{resolve=r;});
+  const first=card._loadMotionDay(cam,"2026-12-15");
+  const old=card._motionPage;
+  card._hass.callWS=async m=>({day:m.day,total:1,offset:0,events:[{time:1797253200,playback:1797253195}]});
+  await card._loadMotionDay(cam,"2026-12-12");
+  resolve({day:"2026-12-15",total:5,offset:0,events:[{time:1797253200,playback:1797253200}]});
+  await first;
+  assert.equal(card._motionPage.day,"2026-12-12");
+  await card._playMotion(cam,old,0);
+  states[cam.camera_entity].attributes.identity_uncertain=true;
+  await card._playMotion(cam,card._motionPage,0);
+  assert.equal(calls.length,0);
+});
+
+test("motion list handles errors, recording controls and the NVR event offset",async()=>{
+  const {card,render,calls}=motionPanel();
+  render();
+  const cam=card.selectedCamera;
+  card._hass.callWS=async()=>{throw Error("private payload");};
+  await card._loadMotionDay(cam,"2026-12-12");
+  assert.match(render(),/History unavailable/);
+  assert.doesNotMatch(render(),/private payload/);
+  card._hass.callWS=async m=>({day:m.day,total:1,offset:m.offset,events:[{time:1797253200,playback:1797253195}]});
+  await card._loadMotionDay(cam,"2026-12-12");
+  card.config.show_playback_panel=false;
+  assert.match(render(),/Recording playback unavailable/);
+  await card._playMotion(cam,card._motionPage,0);
+  assert.equal(calls.length,0);
+  card.config.show_playback_panel=true;
+  await card._playMotion(cam,card._motionPage,0);
+  assert.equal(calls.at(-1).timestamp,new Date(1797253185000).toISOString());
+  assert.equal(calls.at(-1).entity_id,cam.camera_entity);
+});
+
+function zeroSetup(options={}) {
+  const result=setup({grid_source:"channel_zero",...options});
+  const {states,card}=result;
+  states["camera.a_camera_3"]={state:"idle",attributes:{entry_id:"A",channel:"3",online:true}};
+  states["camera.zero"]={state:"idle",attributes:{entry_id:"A",bridge_role:"channel_zero",stream_id:"001"}};
+  card._hass.entities={"camera.zero":{platform:"ha_hikvision_bridge",config_entry_id:"A"}};
+  return result;
+}
+
+test("Channel Zero is opt-in and does not inflate camera counts or enter control discovery",()=>{
+  const {card,states}=zeroSetup({grid_source:"individual"});
+  assert.equal(card.cameras.length,2);
+  assert.equal(card._unavailableCameras().length,0);
+  assert.doesNotMatch(card._renderGridView(),/hik-channel-zero/);
+  card.config.grid_source="channel_zero";
+  assert.match(card._renderGridView(),/hik-channel-zero/);
+  assert.deepEqual([...card._zeroPlan.positions],["1","2","3","4"]);
+  states["camera.zero"].attributes.restored=true;
+  assert.doesNotMatch(card._renderGridView(),/hik-channel-zero/);
+});
+
+test("Channel Zero rejects ambiguous, cross-recorder and playback sources",()=>{
+  const {card,states,attrs}=zeroSetup();
+  const plan=()=>card._channelZeroPlan(card.cameras);
+  attrs.playback_active=true;
+  assert.match(plan().reason,/playback/);
+  attrs.playback_active=false;
+  states["camera.zero2"]=states["camera.zero"];
+  assert.match(plan().reason,/unavailable/);
+  delete states["camera.zero2"];
+  states["camera.a_camera_3"].attributes.entry_id="B";
+  assert.match(plan().reason,/one recorder/);
+  states["camera.a_camera_3"].attributes.entry_id="A";
+  card._hass.entities["camera.zero"].config_entry_id="B";
+  assert.match(plan().reason,/unavailable/);
+});
+
+test("custom tile layout preserves blank slots and rejects duplicate and malformed mappings",()=>{
+  const {card}=zeroSetup({channel_zero_layout:"3,0/0,1"});
+  const html=card._renderGridView();
+  assert.ok(html.indexOf("Open channel 3")<html.indexOf("Open channel 1"));
+  assert.equal(html.match(/data-zero-camera=/g).length,2);
+  for (const layout of ["1,3/1,0","1,3/2","1,<img>","0,0","99"]) {
+    card.config.channel_zero_layout=layout;
+    assert.match(card._renderGridView(),/Check Channel Zero layout/);
+  }
+});
+
 test("connected stream with four unreported inputs shows all eleven unknown states",()=>{
   const {render}=alarmPanel();
   const html=render();
