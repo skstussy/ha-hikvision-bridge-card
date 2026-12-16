@@ -47,6 +47,19 @@ test("speaker discovery keeps recorders, platforms and camera revisions separate
   assert.equal(card._speakerTargets().length,0);
 });
 
+test("speaker tile distinguishes idle from failed announcements and allows retry",()=>{
+  const {card,attrs,states}=setup();
+  attrs.identity_revision="r1";
+  const a={entry_id:"A",channel:"1",identity_revision:"r1",bridge_role:"camera_speaker"};
+  states["media_player.gate"]={state:"idle",attributes:a};
+  assert.match(card._renderSpeakers(),/>Idle</);
+  a.announcement_error="Recorder rejected the speaker connection";
+  const view=card._renderSpeakers();
+  assert.match(view,/Last announcement failed/);
+  assert.match(view,/Recorder rejected the speaker connection/);
+  assert.doesNotMatch(view,/>Ready<|id="hc-sp-test-0"[^>]*disabled/);
+});
+
 test("announcements refuse stale selections and hide service errors",async()=>{
   const {card,attrs,states}=setup();
   attrs.identity_revision="r1";

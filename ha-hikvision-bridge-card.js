@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b18";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b19";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -5453,6 +5453,10 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
       if (stage === "recorder") {
         stop(err?.code === "not_found" ? "Camera changed · select the camera again" :
           err?.code === "unauthorized" ? "Talk requires administrator access" :
+          err?.code === "talk_mapping" ? "Could not verify the camera speaker route · check the recorder mapping" :
+          err?.code === "talk_busy" ? "Speaker in use · end the other Talk session and retry" :
+          err?.code === "talk_open" ? "Recorder rejected the speaker connection" :
+          err?.code === "talk_upload" ? "Recorder refused the audio stream" :
           "Cannot open the camera speaker · check the recorder and other Talk sessions");
       } else if (stage === "processor") {
         stop("Microphone processing failed · check browser audio support");
@@ -7761,7 +7765,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       <div class="hc-speaker-list">${rows.map((r,i)=>{
         const level = Math.round(100 * (r.a.volume_level ?? 0.5));
         const status = r.a.talk_active ? "Live Talk" : r.state === "playing" ? "Playing" :
-          r.state === "buffering" ? "Preparing" : "Ready";
+          r.state === "buffering" ? "Preparing" : r.a.announcement_error ? "Last announcement failed" : "Idle";
         const queued = Number(r.a.queued) || 0;
         return `<div class="hc-output">
           <button class="hc-action" type="button" id="hc-sp-select-${i}" aria-pressed="${d.selected.has(r.key)}">
