@@ -538,7 +538,7 @@ test("alarms report active events before details and disclose missing coverage",
   states["binary_sensor.a_camera_1_motion_alarm"] = { state:"on", attributes:attrs };
   card._videoAccessoryPanel = "alarm";
   const html = render();
-  assert.match(html, /partial coverage/);
+  assert.match(html, /1 active · Stream unavailable/);
   assert.match(html, /role="status">\s*Motion<\/div>/);
   assert.doesNotMatch(html, /All clear/);
 });
@@ -775,6 +775,25 @@ function alarmPanel(ports=["1","2","3","4"]) {
   }};
   return {...fixture,stream};
 }
+
+test("an earlier detection does not imply a fresh motion report after reconnect",()=>{
+  const {card,states,stream}=alarmPanel();
+  const last="2026-12-16T04:44:23+00:00", since="2026-12-16T04:55:00+00:00";
+  stream.attributes.stream_connected_at=since;
+  const attrs={motion_days:[{count:9}],last_motion_at:last,motion_report_status:"awaiting_report"};
+  states["sensor.today"]={state:"9",attributes:attrs};
+  const data=()=>card._buildAlarmDashboardData({alarmStream:"binary_sensor.recorder_connection"}, {}, {motionToday:"sensor.today"});
+  assert.equal(data().cameraAlarmRows[0].value,"Awaiting first report");
+  assert.equal(data().cameraAlarmRows[1].value,card.formatDateTimeLocal(last).replace("T"," "));
+  assert.equal(data().cameraAlarmRows[2].value,card.formatDateTimeLocal(since).replace("T"," "));
+  assert.match(data().explanation,/motion start or stop/);
+  assert.equal(data().activeCount,0);
+  stream.state="off";
+  assert.equal(data().cameraAlarmRows[0].value,"Unavailable");
+  stream.state="on";
+  attrs.restored=true;
+  assert.equal(data().cameraAlarmRows[0].value,"No report");
+});
 
 test("heartbeat-only input reports connection health without claiming alarm coverage",()=>{
   const {render,stream}=alarmPanel();
@@ -1113,7 +1132,9 @@ test("live alarms remain prominent despite partial coverage",()=>{
   Object.assign(stream.attributes,{last_event_type:"motion",alarm_messages_received:6,alarm_events_applied:1});
   states["binary_sensor.patio"]={state:"on",attributes:{entry_id:"A",channel:"1",alarm_key:"motion_1"}};
   const html=render();
-  assert.match(html,/1 active · partial coverage/);
+  assert.match(html,/1 active · 10 alarm states unknown/);
+  assert.doesNotMatch(html,/partial coverage/);
+  assert.match(html,/Some only report when their state changes/);
   assert.match(html,/1 of 11/);
   assert.match(html,/Messages received/);
   assert.match(html,/Events applied/);

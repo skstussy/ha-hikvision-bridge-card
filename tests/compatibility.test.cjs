@@ -21,6 +21,7 @@ function fixture() {
     HTMLElement: class {},
     customElements: { get: n => elements.get(n), define: (n, cls) => elements.set(n, cls) },
     window, console, clearTimeout, setTimeout: window.setTimeout,
+    navigator:{mediaDevices:{getUserMedia:()=>calls.push("microphone")}},
   });
   const Card = elements.get("ha-hikvision-bridge-card");
   const card = new Card();
@@ -138,13 +139,42 @@ test("live, snapshot and successive recordings use the Home Assistant camera pla
   assert.doesNotMatch(source, /playback_uri|rtsp_direct_url|webrtc_url/);
 });
 
+test("voice encoding matches G.711 silence, signed half scale and saturation", () => {
+  const encode = runInNewContext(source.slice(source.indexOf("function hikEncodeVoice"),source.indexOf("class HikvisionPTZCard")) + "\nhikEncodeVoice", {btoa});
+  const samples = [-1,-0.5,0,0.5,1];
+  assert.deepEqual([...Buffer.from(encode(samples,"g.711ulaw"),"base64")],[0,15,255,143,128]);
+  assert.deepEqual([...Buffer.from(encode(samples,"g.711alaw"),"base64")],[42,58,213,165,170]);
+});
+
+test("talkback requires an administrator, a known codec and a current live camera", () => {
+  const {card,states} = fixture();
+  card.isConnected=true;
+  card._hass.callWS=async()=>{};
+  const a = states["camera.b_camera_1"].attributes;
+  Object.assign(a,{talkback_supported:true,identity_revision:"revision",talkback_codec:"g.711alaw"});
+  card.selected=1;
+  assert.equal(card._supportsTalkback(),false);
+  card._hass.user={is_admin:true};
+  assert.equal(card._supportsTalkback(),true);
+  for (const change of [{talkback_codec:"unknown"},{identity_revision:null},{playback_active:true},{identity_uncertain:true}]) {
+    states["camera.b_camera_1"].attributes={...a,...change};
+    assert.equal(card._supportsTalkback(),false);
+    states["camera.b_camera_1"].attributes=a;
+  }
+  card.config.show_talkback=false;
+  assert.equal(card._supportsTalkback(),false);
+});
+
 test("unsupported talkback never requests a microphone or signs a socket", async () => {
   const { card, calls } = fixture();
+  card.isConnected = true;
+  card._hass.user = {is_admin:true};
+  card._hass.callWS = msg => calls.push(msg);
   assert.equal(card._supportsTalkback(), false);
   await card._setTalkActive(true);
   assert.equal(card._talkRequested, false);
   assert.equal(calls.length, 0);
-  assert.doesNotMatch(source, /getUserMedia|auth\/sign_path|new WebSocket/);
+  assert.doesNotMatch(source, /auth\/sign_path|new WebSocket/);
 });
 
 test("full card renders a camera without any stream URL", () => {

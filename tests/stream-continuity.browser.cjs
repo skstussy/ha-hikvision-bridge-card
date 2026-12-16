@@ -776,6 +776,116 @@ async function main() {
     await page.click("[data-marker].audio");
     await page.waitForFunction(()=>seekCalls.at(-1)?.data?.timestamp===new Date(1797253206000).toISOString());
     console.log("Health, diagnostics, event grouping, bookmarks and marker playback passed");
+    const voice = await browser.newPage({offline:true});
+    voice.on("pageerror",e=>errors.push(e.message));
+    voice.setDefaultTimeout(5000);
+    await voice.route("https://intercom.invalid/**",r=>r.fulfill({contentType:"text/html",
+      body:"<style>ha-card,ha-hikvision-bridge-card{display:block}</style>"}));
+    await voice.goto("https://intercom.invalid/");
+    await voice.addScriptTag({path:path.resolve(__dirname,"../ha-hikvision-bridge-card.js")});
+    const initial = await voice.evaluate(async ()=>{
+      window.loadCardHelpers = async()=>({createCardElement:()=>document.createElement("div")});
+      window.messages = [];
+      window.sources = [];
+      Object.defineProperty(navigator.mediaDevices,"getUserMedia",{value:async()=>{
+        const ctx = new AudioContext();
+        const dest = ctx.createMediaStreamDestination();
+        const osc = ctx.createOscillator();
+        osc.connect(dest);
+        osc.start();
+        sources.push({ctx,stream:dest.stream});
+        if (window.delayAccess) await new Promise(resolve=>window.grant=resolve);
+        return dest.stream;
+      }});
+      window.c = document.createElement("ha-hikvision-bridge-card");
+      c.setConfig({});
+      window.a = {channel:"1",entry_id:"demo",identity_revision:"rev",online:true,stream_mode:"webrtc"};
+      window.h = {states:{"camera.demo_camera_1":{state:"streaming",attributes:a}},
+        entities:{"camera.demo_camera_1":{platform:"ha_hikvision_bridge",config_entry_id:"demo"}},
+        user:{is_admin:true},callWS:async m=>{messages.push(m);return {codec:"g.711ulaw"}}};
+      c.hass=h;
+      await new Promise(resolve=>setTimeout(resolve,20));
+      document.body.append(c);
+      await c._setTalkActive(true);
+      return [!!c.querySelector("#hc-talk"),sources.length];
+    });
+    assert.deepEqual(initial,[false,0]);
+    await voice.waitForFunction(()=>c._liveCheck!=null);
+    await voice.evaluate(()=>{
+      Object.assign(a,{talkback_supported:true,talkback_codec:"g.711ulaw"});
+      c.hass=h;
+    });
+    await voice.hover("#hc-talk");
+    await voice.mouse.down();
+    await voice.waitForFunction(()=>messages.some(m=>m.action==="audio")||c._voiceError);
+    assert.equal(await voice.evaluate(()=>c._voiceError?.reason),undefined);
+    assert.equal(await voice.evaluate(()=>atob(messages.find(m=>m.action==="audio").audio).length),1024);
+    await voice.mouse.up();
+    await voice.waitForFunction(()=>messages.at(-1)?.action==="stop"&&!c._talkRequested);
+    assert.equal(await voice.evaluate(()=>sources[0].stream.getTracks()[0].readyState),"ended");
+    await voice.evaluate(()=>{window.delayAccess=true;});
+    await voice.hover("#hc-talk");
+    await voice.mouse.down();
+    await voice.waitForFunction(()=>window.grant);
+    await voice.mouse.up();
+    await voice.evaluate(()=>grant());
+    await voice.waitForFunction(()=>sources[1].stream.getTracks()[0].readyState==="ended");
+    assert.equal(await voice.evaluate(()=>messages.filter(m=>m.action==="start").length),1);
+    await voice.evaluate(()=>{
+      window.delayAccess=false;
+      c.setConfig({card_mode:"mini",talk_mode:"toggle"});
+      c.hass=h;
+    });
+    await voice.click("#hik-mini-talk-toggle");
+    await voice.waitForFunction(()=>c._talkActive);
+    await voice.evaluate(()=>window.dispatchEvent(new Event("blur")));
+    await voice.waitForFunction(()=>!c._talkRequested&&sources[2].stream.getTracks()[0].readyState==="ended");
+    await voice.evaluate(()=>{ h.connection={connected:true}; c.hass=h; });
+    await voice.click("#hik-mini-talk-toggle");
+    await voice.waitForFunction(()=>c._talkActive);
+    await voice.evaluate(()=>{ h.connection.connected=false; });
+    await voice.waitForFunction(()=>!c._talkRequested&&sources[3].stream.getTracks()[0].readyState==="ended");
+    await voice.evaluate(()=>{ h.connection.connected=true; c.hass=h; });
+    await voice.click("#hik-mini-talk-toggle");
+    await voice.waitForFunction(()=>c._talkActive);
+    await voice.evaluate(()=>{
+      h.states["camera.demo_camera_2"]={state:"streaming",attributes:{...a,channel:"2",identity_revision:"rev2"}};
+      c.selected=1;
+      c.hass=h;
+    });
+    await voice.waitForFunction(()=>!c._talkRequested&&sources[4].stream.getTracks()[0].readyState==="ended");
+    assert.ok(await voice.evaluate(()=>messages.every(m=>m.entity_id==="camera.demo_camera_1")));
+    const burst = await voice.evaluate(async()=>{
+      c.setConfig({card_mode:"full"});
+      c._videoAccessoryPanel="audio_console";
+      c.hass=h;
+      const render=c.render.bind(c);
+      const seen=[];
+      c.render=(fromHass)=>{if(fromHass) seen.push(c._hass.sequence);render(fromHass);};
+      for (let i=1;i<=80;i++) c.hass={...h,sequence:i};
+      await new Promise(resolve=>setTimeout(resolve,300));
+      return seen;
+    });
+    assert.ok(burst.length<=2 && burst.at(-1)===80,"Sentinel must coalesce updates and render the latest state");
+    await voice.evaluate(()=>{
+      h.states["sensor.status_2"]={state:"running",attributes:{
+        bridge_role:"audio_native_stream_status",entry_id:"demo",channel:"2",
+        sentinel_enabled:true,sentinel_channels:["2"],sentinel_total:1,sentinel_listening:["2"]}};
+      c.hass=h;
+    });
+    await voice.waitForFunction(()=>c.innerText.includes("Sentinel skips speech"));
+    await voice.hover("#hc-sentinel-talk");
+    await voice.mouse.down();
+    await voice.waitForFunction(()=>messages.some(m=>m.action==="audio"&&m.entity_id==="camera.demo_camera_2"));
+    await voice.evaluate(()=>{h.states["sensor.status_2"].attributes.talkback_channel="2";c.hass=h;});
+    await voice.waitForFunction(()=>c.querySelector("#hc-mic-1").innerText.includes("Talk live"));
+    assert.match(await voice.locator("#hc-sentinel-talk").innerText(),/Release to stop/i);
+    await voice.mouse.up();
+    await voice.waitForFunction(()=>!c._talkRequested&&sources[5].stream.getTracks()[0].readyState==="ended");
+    assert.ok(await voice.evaluate(()=>messages.every(m=>m.type==="ha_hikvision_bridge/talk")));
+    assert.match(await voice.locator(".hc-sentinel").innerText(),/1 of 1 listening/i);
+    await voice.evaluate(async()=>{for (const s of sources) await s.ctx.close();});
+    console.log("Detached live player, simulated talk, late permission, mini toggle, blur, disconnect, camera switch and burst updates passed");
     assert.deepEqual(errors,[]);
   } finally {
     await browser.close();
