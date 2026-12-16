@@ -6,7 +6,7 @@
 
 View a single camera or a live grid in Home Assistant. Move a PTZ camera inside the video, find a recording, inspect alarms and select microphones for Audio Sentinel. Use the **full card** for all tools or a **mini card** for a compact live view.
 
-[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b19 notes](RELEASE-1.7.0b19.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
+[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b20 notes](RELEASE-1.7.0b20.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
 
 ## Install with HACS
 
@@ -14,7 +14,7 @@ View a single camera or a live grid in Home Assistant. Move a PTZ camera inside 
 2. Search HACS for **HA Hikvision Bridge Card**. If missing, add [this repository](https://github.com/skstussy/ha-hikvision-bridge-card) as a **Dashboard** repository using [Custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/). Download the card.
 3. Hard-refresh the dashboard. Add a manual card and paste a configuration below. Keep recorder URLs and passwords out of the YAML.
 
-**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b19` with bridge `1.2.0b16`.
+**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b20` with bridge `1.2.0b17`.
 
 ### Manual installation
 
@@ -70,6 +70,10 @@ cameras:
 | `show_controls` / `controls_mode` | `true` / `always` | `toggle` starts closed. Setting `show_controls` to `false` hides both the button and the pad. |
 | `show_camera_chips` | `true` | Show the camera selectors. |
 | `mini_camera_cycle_seconds` | `60` | Idle interval in mini mode. The editor accepts 5 to 3,600 seconds. |
+| `video_fit` | `fit` | Single-camera video sizing in full and mini cards. `fit` keeps the whole picture, `fill` crops the edges, and `stretch` changes the proportions. |
+| `fullscreen_hd` | `false` | Switch a single live sub-stream to the separate main-stream camera in fullscreen. Requires the bridge option below. |
+| `show_quality_overlay` | `false` | Show player status and available measurements over the live video. |
+| `digital_zoom` | `true` | Offer the magnifier on single-camera video. Scrolling works normally until you open it. |
 | `stream_mode` / `stream_channel` | `auto` / `auto` | Follow the bridge or choose a [mode](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/streaming.md) and `main` or `sub`. Explicit `stream_channel` overrides legacy `stream_profile`. |
 | `speed` / `ptz_duration` | `50` / `150` | Movement speed and pulse duration in milliseconds. |
 | `show_playback_panel` / `show_alarm_dashboard` | `true` / `true` | Show the recording and alarm tools when available. |
@@ -80,6 +84,26 @@ cameras:
 | `speaker_default` | `false` | Start muted. Playback of sound depends on the active stream and browser. |
 
 The visual editor preserves custom camera lists. Existing `lens_stop_safeguard` values are ignored because the bridge ends each timed lens pulse.
+
+### Video sizing and stream details
+
+Choose **Video sizing** in the card editor to set the default. Open **More → Stream details** to override it for one camera. This choice is stored in the current browser for the signed-in Home Assistant user when stable camera identity and browser storage are available. **Use default** clears it. Grid tiles and Channel Zero keep their own layouts.
+
+Select the **magnifier** to zoom locally up to 8×, including on fixed cameras. Use the wheel, pinch or +/− to zoom and drag to pan. With the video focused, arrow keys pan and +/− adjust zoom. Select the magnification number or double-click to reset. Close the magnifier to resume normal scrolling and PTZ controls. Digital zoom never moves a camera.
+
+**Player** shows decoded size, aspect ratio, frame rate and video bitrate. Toggle **Live stats** to keep readings on the live image after closing the panel. A dash indicates a missing measurement. Browser support varies, and a bitrate reading needs two consecutive samples. **Recorder settings** shows the selected profile and its configured limits. With variable bitrate (VBR), actual traffic can be lower than the cap.
+
+**More → Stream mode** separates the requested mode from the browser connection. An RTSP feed from the recorder can reach the browser over WebRTC. The card confirms WebRTC only when it can read incoming video statistics from that player. **Unconfirmed** means those measurements are unavailable. Check the camera name, recorder channel and stream ID together, as entity IDs can retain old names.
+
+**More → Stream quality** compares Sub, Main or Active profile settings without starting additional streams. A dot marks values that differ from a strict majority of reported values for that profile on the same recorder. Ties have no majority. Select a camera for its player readings.
+
+### Automatic fullscreen HD
+
+1. Under **Settings → Devices & services → HA Hikvision Bridge**, open the recorder options. Enable **Expose separate main-stream cameras for fullscreen HD**. Review who can access these extra camera entities.
+2. Enable **Automatic fullscreen HD** in the card editor or add `fullscreen_hd: true` to the card YAML. Leave both settings off to keep the original behavior.
+3. Open a single live sub-stream in fullscreen. The card uses the matching main-stream entity for this viewer only. Exiting fullscreen restores the ordinary player. If the HD camera is missing, ambiguous or fails to play, the card uses the normal feed. The grid, snapshots and recording playback do not switch.
+
+Manual profile and mode changes still affect the shared Home Assistant camera. A fixed YAML preference applies when a camera is first selected in a card instance. Subsequent state updates respect manual changes. Leave both preferences on `auto` to follow the bridge.
 
 ## Using the full card
 

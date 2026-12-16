@@ -89,6 +89,88 @@ async function main() {
     assert.equal(check.removed,0);
     assert.equal(check.connected,1);
 
+    await page.evaluate(()=>{
+      const player=card.querySelector("test-player");
+      window.fitPlayer=player;
+      const rtc=document.createElement("ha-web-rtc-player");
+      const media=document.createElement("video");
+      player.attachShadow({mode:"open"}).append(rtc);
+      rtc.attachShadow({mode:"open"}).append(media);
+      Object.defineProperties(media,{readyState:{value:4},videoWidth:{value:640},
+        videoHeight:{value:480},paused:{value:false}});
+      let time=0;
+      rtc._peerConnection={getStats:async()=>[{kind:"video",type:"inbound-rtp",timestamp:time+=1500,
+        framesPerSecond:19,bytesReceived:time*50}]};
+      player.setConfig=config=>{media.style.objectFit=config.fit_mode;};
+      player.setConfig(card._videoCardConfig);
+      card._videoAccessoryPanel="stream_info";
+      card.render();
+    });
+    await page.waitForFunction(()=>card.querySelector('[data-stream-value="bitrate"]')?.textContent==="400 kbps");
+    assert.equal(await page.innerText('[data-stream-value="fps"]'),"19 FPS");
+    assert.equal(await page.innerText('[data-stream-value="connection"]'),"WebRTC");
+    assert.equal(await page.innerText('[data-stream-value="resolution"]'),"640 × 480 · 4:3");
+    for(const [fit,expected] of [["fit","contain"],["fill","cover"],["stretch","fill"],["fit","contain"]]){
+      await page.selectOption("#hc-video-fit",fit);
+      assert.equal(await page.locator("test-player video").evaluate(v=>getComputedStyle(v).objectFit),expected);
+      assert.ok(await page.evaluate(()=>fitPlayer===card.querySelector("test-player") && stats.removed===0));
+    }
+    await page.click("#hc-quality-toggle");
+    await page.click("#hik-stream-info-overlay-close");
+    await page.waitForFunction(()=>card.querySelector("[data-quality-overlay]")?.textContent.includes("WebRTC"));
+    await page.evaluate(()=>{card._videoAccessoryPanel="stream_mode";card.render();});
+    await page.waitForFunction(()=>card.querySelector('[data-stream-value="connection"]')?.textContent==="WebRTC");
+    await page.evaluate(()=>{
+      card._qualityOverride=false;
+      card.render();
+    });
+    assert.equal(await page.innerText('[data-stream-value="connection"]'),"WebRTC");
+    await page.click("#hik-stream-mode-overlay-close");
+    assert.equal(await page.evaluate(()=>card._streamReadings),null);
+    console.log("Fit, Fill and Stretch kept one player. WebRTC readings stopped when all diagnostics closed");
+
+    await page.click("#hc-zoom-open");
+    const zoomHost=page.locator("#hikvision-video-host");
+    await zoomHost.scrollIntoViewIfNeeded();
+    const boxZoom=await zoomHost.boundingBox();
+    const midX=boxZoom.x+boxZoom.width/2, midY=boxZoom.y+boxZoom.height/2;
+    await page.mouse.move(midX,midY);
+    await page.mouse.wheel(0,-100);
+    await page.waitForFunction(()=>card._zoom?.scale>1);
+    await page.mouse.down();
+    await page.mouse.move(midX+10,midY+10);
+    await page.mouse.up();
+    assert.ok(await page.evaluate(()=>card._zoom.x>0 && card._zoom.y>0 && fitPlayer.isConnected));
+    await page.click("#hc-zoom-reset");
+    assert.equal(await page.evaluate(()=>card._zoom.scale),1);
+    const pinch=await zoomHost.evaluate(host=>{
+      const {x,y,width,height}=host.getBoundingClientRect();
+      const pointer=(pointerId,offset)=>({pointerId,clientX:x+width/2+offset,clientY:y+height/2,button:0,preventDefault(){}});
+      host.setPointerCapture=()=>{};
+      try {
+        host.onpointerdown(pointer(1,-30));
+        host.onpointerdown(pointer(2,30));
+        host.onpointermove(pointer(1,-60));
+        host.onpointermove(pointer(2,60));
+        host.onpointerup(pointer(1,-60));
+        host.onpointercancel(pointer(2,60));
+        return [card._zoom.scale,card._zoom.points.size];
+      } finally { delete host.setPointerCapture; }
+    });
+    assert.deepEqual(pinch,[2,0]);
+    await page.click("#hc-zoom-in");
+    await page.click("#hc-zoom-close");
+    assert.ok(await page.evaluate(()=>!card._zoom && !card.querySelector(".hc-zooming") && fitPlayer.isConnected));
+    await page.click("#hc-more");
+    await page.click("#hc-quality-open");
+    assert.equal(await page.locator(".hc-compare-row").count(),8);
+    await page.click("#hc-quality-main");
+    assert.equal(await page.locator("test-player").count(),1);
+    assert.equal(await page.evaluate(()=>stats.removed),0);
+    await page.click("#hc-quality-back");
+    await page.click("#hc-more");
+    console.log("Wheel zoom, pan, reset and eight-camera quality comparison retained one live player");
+
     await page.click("#hik-overlay-cycle-next");
     await page.waitForSelector('test-player[data-camera="camera.demo_camera_2"]',{state:"attached"});
     assert.equal(await page.evaluate(()=>stats.removed),1);
@@ -776,6 +858,33 @@ async function main() {
     await page.click("[data-marker].audio");
     await page.waitForFunction(()=>seekCalls.at(-1)?.data?.timestamp===new Date(1797253206000).toISOString());
     console.log("Health, diagnostics, event grouping, bookmarks and marker playback passed");
+    await page.evaluate(()=>{
+      const a=states["camera.demo_camera_1"].attributes;
+      Object.assign(a,{identity_revision:"rev",stream_profile:"sub",main_stream_id:"101",playback_active:false,stream_mode:"webrtc"});
+      states["camera.full_hd"]={state:"idle",attributes:{entry_id:"demo",identity_revision:"rev",source_channel:"1",
+        stream_id:"101",bridge_role:"fullscreen_main",card_visible:false}};
+      window.hdCalls=[];
+      window.loadCardHelpers=async()=>({createCardElement(config){
+        const player=document.createElement("test-player");
+        player.dataset.camera=config.entity;
+        return player;
+      }});
+      card.setConfig({fullscreen_hd:true,show_quality_overlay:true});
+      card._gridMode=false;
+      card._videoAccessoryPanel="";
+      card._playbackOverlayVisible=false;
+      card.hass={...card._hass,states:{...states},callService:(...args)=>hdCalls.push(args)};
+      card.selected=0;
+      card.render();
+    });
+    await page.waitForSelector('test-player[data-camera="camera.demo_camera_1"]',{state:"attached"});
+    await page.click("#hik-overlay-fullscreen");
+    await page.waitForSelector('test-player[data-camera="camera.full_hd"]',{state:"attached"});
+    assert.equal(await page.locator("[data-quality-overlay]").count(),1);
+    await page.evaluate(()=>document.exitFullscreen());
+    await page.waitForSelector('test-player[data-camera="camera.demo_camera_1"]',{state:"attached"});
+    assert.equal(await page.evaluate(()=>hdCalls.filter(c=>c[1]==="set_stream_profile").length),0);
+    console.log("Fullscreen uses the isolated HD camera and restores the normal viewer without a profile service call");
     const voice = await browser.newPage({offline:true});
     voice.on("pageerror",e=>errors.push(e.message));
     voice.setDefaultTimeout(5000);

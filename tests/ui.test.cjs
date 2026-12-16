@@ -31,6 +31,170 @@ function setup(options = {}, environment = {}) {
   return { card, editor, render, attrs, events, calls, states };
 }
 
+test("video sizing edits only video_fit and preserves mini and custom YAML",()=>{
+  const original={type:"custom:ha-hikvision-bridge-card",card_mode:"mini",stream_profile:"sub",other:"kept"};
+  const {card,editor,events}=setup(original);
+  assert.equal(card._videoFit(),"fit");
+  editor.setConfig(original);
+  assert.match(editor.innerHTML,/id="video_fit"[^>]*><option value="fit" selected/);
+  editor.querySelector=id=>id==="#video_fit" ? {value:"stretch"} : null;
+  editor._valueChanged("video_fit");
+  assert.deepEqual(JSON.parse(JSON.stringify(events[0])),{...original,video_fit:"stretch"});
+  card._setCameraFit("fill");
+  card.setConfig(events[0]);
+  assert.equal(card._videoFit(),"stretch");
+  card.setConfig({video_fit:"constructor"});
+  assert.equal(card._videoFit(),"fit");
+});
+
+test("one camera's display preference survives reload without leaking to a replacement or user",()=>{
+  const saved=new Map();
+  const window={setTimeout,clearTimeout,localStorage:{
+    getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)}};
+  const {card,attrs}=setup({video_fit:"stretch"},{window});
+  attrs.display_key="front";
+  card._hass.user={id:"one"};
+  card._setCameraFit("fill");
+  card.setConfig({video_fit:"fit"});
+  assert.equal(card._videoFit(),"fill");
+  attrs.display_key="other";
+  assert.equal(card._videoFit(),"fit");
+  attrs.display_key="front";
+  card._hass.user.id="two";
+  assert.equal(card._videoFit(),"fit");
+  card._hass.user.id="one";
+  assert.equal(card._videoFit(),"fill");
+  card._setCameraFit("default");
+  assert.equal(saved.size,0);
+});
+
+test("configured profile is an initial preference, not a repeating override",()=>{
+  const {card,calls,attrs,render}=setup({stream_channel:"sub"});
+  attrs.stream_profile="main";
+  render();
+  attrs.stream_profile="sub";
+  render();
+  attrs.stream_profile="main";
+  render();
+  card.setConfig({stream_channel:"sub",show_title:false});
+  render();
+  assert.equal(calls.filter(c=>c.service==="set_stream_profile").length,1);
+  attrs.identity_revision="new";
+  render();
+  assert.equal(calls.length,1,"a replacement must be explicitly selected");
+  card.selected=0;
+  render();
+  assert.equal(calls.filter(c=>c.service==="set_stream_profile").length,2);
+});
+
+test("fullscreen HD uses only a unique matching live companion and never switches the shared profile",()=>{
+  const {card,attrs,states,calls,render}=setup({fullscreen_hd:true,stream_channel:"main"});
+  Object.assign(attrs,{identity_revision:"r1",stream_profile:"sub",main_stream_id:"101"});
+  const a={entry_id:"A",source_channel:"1",bridge_role:"fullscreen_main",stream_id:"101",identity_revision:"r1"};
+  states["camera.hd"]={state:"idle",attributes:a};
+  card._isVideoFullscreen=()=>true;
+  render();
+  assert.equal(card._hdEntity,"camera.hd");
+  assert.equal(card.cameras.length,1);
+  assert.equal(card._unavailableCameras().length,0);
+  for(const change of [{identity_revision:"r2"},{entry_id:"B"},{source_channel:"2"},{stream_id:"201"},{restored:true}]){
+    states["camera.hd"].attributes={...a,...change};
+    render();
+    assert.equal(card._hdEntity,null);
+  }
+  states["camera.hd"].attributes=a;
+  states["camera.clone"]=states["camera.hd"];
+  render();
+  assert.equal(card._hdEntity,null);
+  delete states["camera.clone"];
+  render();
+  assert.ok(card._fallbackFromHD());
+  assert.equal(card._hdEntity,null);
+  assert.equal(calls.length,0);
+});
+
+test("quality comparison identifies minority settings without starting other players",()=>{
+  const {card,states,attrs,render,calls}=setup();
+  const profile={width:640,height:360,max_frame_rate:"2000",bitrate_mode:"VBR",constant_bitrate:512,video_codec:"H.265"};
+  attrs.stream_settings={sub:profile};
+  for (let i=2;i<=3;i++) states["camera.demo_"+i]={state:"idle",attributes:{...attrs,channel:String(i),
+    stream_settings:{sub:{...profile,height:i===2?480:360}}}};
+  card._videoAccessoryPanel="quality";
+  const html=render();
+  assert.equal(card._qualityRows("sub").filter(row=>row.different.some(Boolean)).length,1);
+  assert.match(html,/640 × 480 · 4:3/);
+  assert.match(html,/20 FPS/);
+  assert.match(html,/512 kbps cap/);
+  assert.equal(calls.length,0);
+  assert.equal((html.match(/id="hikvision-video-host"/g)||[]).length,1);
+  states["camera.demo_4"]={state:"idle",attributes:{...attrs,channel:"4",stream_settings:{}}};
+  assert.equal(card._qualityRows("sub").filter(row=>row.different.some(Boolean)).length,1);
+  states["camera.demo_4"].attributes.stream_settings={sub:{...profile,height:480}};
+  assert.equal(card._qualityRows("sub").filter(row=>row.different.some(Boolean)).length,0,"tie");
+  states["camera.demo_4"].attributes.entry_id="B";
+  assert.equal(card._qualityRows("sub").filter(row=>row.different.some(Boolean)).length,1,"separate recorder");
+});
+
+test("stream mode separates recorder routing and browser evidence even with an old entity ID",()=>{
+  const {card,attrs,states,render}=setup();
+  states["camera.court_yard_2"]=states["camera.a_camera_1"];
+  delete states["camera.a_camera_1"];
+  Object.assign(attrs,{channel:"3",friendly_name:"Main Bedroom",stream_mode:"webrtc",
+    stream_id:"302",stream_profile:"sub",stream_transport:"RTSP"});
+  card._videoAccessoryPanel="stream_mode";
+  const html=render();
+  for(const part of ["CH 3 · Main Bedroom","camera.court_yard_2","302","ISAPI RTSP",
+    "Requested mode",'data-stream-value="connection">Unconfirmed']) assert.ok(html.includes(part),part);
+  attrs.stream_mode="snapshot";
+  assert.doesNotMatch(render(),/data-stream-readings/);
+});
+
+test("stream details separate measured video from recorder settings",()=>{
+  const {card,attrs,render}=setup();
+  Object.assign(attrs,{stream_width:"640",stream_height:"480",stream_bitrate:"512",
+    stream_bitrate_mode:"VBR",stream_max_frame_rate:"2000"});
+  card._videoAccessoryPanel="stream_info";
+  const view=render();
+  for (const part of ["640 × 480 · 4:3","Bitrate cap","512 kbps","20 FPS",'data-stream-value="fps">—'])
+    assert.ok(view.includes(part),part);
+  Object.assign(attrs,{stream_bitrate_mode:"CBR",stream_max_frame_rate:"0",stream_height:"360"});
+  assert.match(render(),/640 × 360 · 16:9/);
+  assert.match(render(),/Max frame rate<\/b>\s*<span>Auto/);
+  assert.doesNotMatch(render(),/Bitrate cap/);
+});
+
+test("video counter deltas ignore stale, reset and replaced sources",()=>{
+  const {card}=setup();
+  const first={source:"cam",id:"a",time:1000,bytes:1234,frames:17};
+  const next={...first,time:2500,bytes:97234,frames:47};
+  assert.equal(card._videoRates(next,first).fps,"20 FPS");
+  assert.equal(card._videoRates(next,first).bitrate,"512 kbps");
+  for (const change of [{source:"other"},{id:"b"},{time:1000},{time:12000},{bytes:4,frames:1}]) {
+    const values=card._videoRates({...next,...change},first);
+    assert.equal(values.fps,"—");
+    assert.equal(values.bitrate,"—");
+  }
+});
+
+test("WebRTC readings exclude audio and fall back to player counters",async()=>{
+  const {card}=setup({},{performance:{now:()=>123}});
+  const peer={getStats:async()=>[
+    {kind:"audio",type:"inbound-rtp",bytesReceived:1},
+    {kind:"video",type:"outbound-rtp",bytesReceived:2},
+    {kind:"video",type:"inbound-rtp",bytesReceived:350,framesPerSecond:19.8}]};
+  const video={getRootNode:()=>({host:{_peerConnection:peer}}),
+    getVideoPlaybackQuality:()=>({totalVideoFrames:33,droppedVideoFrames:1})};
+  const sample=await card._videoSample(video);
+  assert.equal(sample.connection,"WebRTC");
+  assert.equal(sample.bytes,350);
+  assert.equal(card._videoRates(sample).fps,"19.8 FPS");
+  peer.getStats=async()=>{throw new Error("not supported")};
+  const fallback=await card._videoSample(video);
+  assert.equal(fallback.connection,undefined);
+  assert.equal(fallback.frames,32);
+  assert.equal(fallback.bytes,undefined);
+});
+
 test("speaker discovery keeps recorders, platforms and camera revisions separate",()=>{
   const {card,attrs,states}=setup();
   attrs.identity_revision="r1";

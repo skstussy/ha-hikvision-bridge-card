@@ -1,4 +1,24 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b19";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b20";
+
+const HIK_VIDEO_FIT = {fit:"contain", fill:"cover", stretch:"fill"};
+
+function hikVideoFit(value) {
+  return Object.hasOwn(HIK_VIDEO_FIT, value) ? value : "fit";
+}
+
+function hikFitOptions(value) {
+  return Object.keys(HIK_VIDEO_FIT).map(key =>
+    `<option value="${key}" ${hikVideoFit(value) === key ? "selected" : ""}>${key[0].toUpperCase()+key.slice(1)}</option>`
+  ).join("");
+}
+
+function hikResolution(width, height) {
+  const w = Number(width), h = Number(height);
+  if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w <= 0 || h <= 0) return "—";
+  let a=w, b=h;
+  while (b) [a,b]=[b,a%b];
+  return `${w} × ${h} · ${w/a}:${h/a}`;
+}
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -137,6 +157,11 @@ _pushDebugEntry(entry) {
 
   setConfig(config) {
     if (this._voice) this._endVoice(this._voice);
+    const previousConfig = this.config;
+    this._fitChoice = null;
+    this._hdFailed = null;
+    this._qualityOverride = null;
+    this._zoom = null;
     this._talkModeOverride = null;
     this._renderedView = null;
     this._activity = this._dayStrip = this._diagnosis = null;
@@ -151,6 +176,10 @@ _pushDebugEntry(entry) {
       refocus_step: 40,
       auto_discover: true,
       video_mode: "rtsp_direct",
+      video_fit: "fit",
+      fullscreen_hd: false,
+      show_quality_overlay: false,
+      digital_zoom: true,
       stream_mode: "auto",
       stream_channel: "auto",
       controls_mode: "always",
@@ -196,7 +225,10 @@ _pushDebugEntry(entry) {
     this.config.stream_mode = this._normalizeConfiguredStreamMode(this.config.stream_mode);
     this.config.stream_channel = this._normalizeConfiguredStreamChannel(config?.stream_channel ?? config?.stream_profile ?? "auto");
     this.config.debug = this._normalizeDebugConfig(this.config);
-    this._configuredStreamPreferenceState = this._configuredStreamPreferenceState || {};
+    if (!previousConfig || previousConfig.stream_mode !== this.config.stream_mode ||
+        previousConfig.stream_channel !== this.config.stream_channel) {
+      this._configuredStreamPreferenceState = {};
+    }
     this._miniWebRtcControlTimers = Array.isArray(this._miniWebRtcControlTimers) ? this._miniWebRtcControlTimers : [];
     this._miniWebRtcControlSyncToken = Number.isFinite(this._miniWebRtcControlSyncToken) ? this._miniWebRtcControlSyncToken : 0;
     this._miniOverlayVisible = this._miniOverlayVisible === true;
@@ -317,6 +349,11 @@ _pushDebugEntry(entry) {
 
 
   connectedCallback() {
+    this._fullscreenChanged ??= () => {
+      if (!this._isVideoFullscreen()) this._hdFailed = null;
+      if (this.isConnected && this.config && this._hass) this.render();
+    };
+    this.addEventListener?.("fullscreenchange",this._fullscreenChanged);
     this._guardAudioPress ??= event => {
       // Talk captures its pointer on the persistent video container. Allow
       // the connecting and live indicators to update throughout a long hold.
@@ -343,6 +380,8 @@ _pushDebugEntry(entry) {
   }
 
   disconnectedCallback() {
+    this.removeEventListener?.("fullscreenchange",this._fullscreenChanged);
+    this._hdFailed = this._zoom = null;
     this._activity = this._dayStrip = this._diagnosis = null;
     this.removeEventListener?.("pointerdown", this._guardAudioPress, true);
     this._releaseAudioPress?.();
@@ -377,6 +416,7 @@ _pushDebugEntry(entry) {
   }
 
   _cleanupVideoCard() {
+    this._stopStreamReadings();
     window.clearTimeout(this._liveCheck);
     if (this._liveHealth) this._liveHealth.video = null;
     this._liveCheck = null;
@@ -395,7 +435,6 @@ _pushDebugEntry(entry) {
     const card = this._videoCard;
     this._videoCard = null;
     this._videoCardConfig = null;
-    this._videoCardConfig = this._videoCardConfig || null;
     if (!card) return;
     try {
       if (typeof card.remove === "function") card.remove();
@@ -481,6 +520,36 @@ _pushDebugEntry(entry) {
     });
   }
 
+
+  _isVideoFullscreen() {
+    const el = this.getRootNode?.()?.fullscreenElement || globalThis.document?.fullscreenElement;
+    return !!el && (el === this || el === this.querySelector(".hik-video-block"));
+  }
+
+  _fullscreenSource(cam, attrs) {
+    if (!this.config.fullscreen_hd || !this._isVideoFullscreen() || this._gridMode ||
+        !cam?.entry_id || !attrs.identity_revision || attrs.playback_active ||
+        attrs.stream_mode === "snapshot" || attrs.stream_profile !== "sub" ||
+        !attrs.main_stream_id || this._hdFailed === this._selectedKey) return null;
+    const matches = (this._renderPass?.cameraEntries ?? Object.entries(this._hass.states)).filter(([id,state])=>{
+      const a=state?.attributes;
+      const platform=this._hass.entities?.[id]?.platform;
+      return id.startsWith("camera.") && (!platform || platform==="ha_hikvision_bridge") &&
+        a?.bridge_role==="fullscreen_main" && a.entry_id===cam.entry_id &&
+        String(a.source_channel)===String(cam.channel) && a.identity_revision===attrs.identity_revision &&
+        String(a.stream_id)===String(attrs.main_stream_id) && !a.restored &&
+        !["unavailable","unknown"].includes(state.state);
+    });
+    return matches.length===1 ? matches[0][0] : null;
+  }
+
+  _fallbackFromHD() {
+    if (!this._hdEntity) return false;
+    this._hdFailed = this._selectedKey;
+    this._noteConnection(this.selectedCamera,"Fullscreen HD unavailable · resumed normal stream");
+    this.render();
+    return true;
+  }
 
   _toggleFullscreenVideo() {
     const el = this._normalizeCardMode(this.config.card_mode) === "mini" ? this.querySelector(".hik-video-block") : this;
@@ -765,7 +834,7 @@ _pushDebugEntry(entry) {
 
   _syncMiniCameraCycle({ playbackActive = false } = {}) {
     const cameras = this.cameras || [];
-    const enabled = !this._talkRequested && this._isMiniCardMode() && playbackActive !== true && cameras.length > 1;
+    const enabled = !this._talkRequested && !this._zoom && !this._isVideoFullscreen() && this._isMiniCardMode() && playbackActive !== true && cameras.length > 1;
     if (!enabled) {
       this._clearMiniCameraCycleTimer();
       this._miniNoMotionSince = 0;
@@ -2820,7 +2889,7 @@ _toggleDebugFilter(kind, value) {
   _cameraAvailable(entity) {
     const attrs = entity?.attributes;
     return !!attrs && !attrs.restored && !["unavailable", "unknown"].includes(entity.state)
-      && attrs.bridge_role !== "channel_zero" && attrs.online !== false && attrs.identity_uncertain !== true && attrs.card_visible !== false;
+      && !["channel_zero","fullscreen_main"].includes(attrs.bridge_role) && attrs.online !== false && attrs.identity_uncertain !== true && attrs.card_visible !== false;
   }
 
   discoverCameras() {
@@ -2935,7 +3004,7 @@ _toggleDebugFilter(kind, value) {
   _unavailableCameras() {
     const result = [];
     for (const [id, state] of this._renderPass?.cameraEntries ?? Object.entries(this._hass?.states || {})) {
-      if (!id.startsWith("camera.") || state.attributes?.bridge_role === "channel_zero" || this._cameraAvailable(state)) continue;
+      if (!id.startsWith("camera.") || ["channel_zero","fullscreen_main"].includes(state.attributes?.bridge_role) || this._cameraAvailable(state)) continue;
       const attrs = state.attributes || {};
       const platform = this._hass.entities?.[id]?.platform;
       const entry = this._entryForEntity(id);
@@ -6511,6 +6580,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       } else {
         const previous = watch.status;
         watch.status = this._sampleLivePlayer(this._findNestedSelector(host,"video"),now,watch);
+        if (watch.status === "Stalled" && this._fallbackFromHD()) return;
         if (watch.status === "Stalled" && watch.retries < 3 && now >= (watch.nextRetry || 0)) {
           watch.nextRetry = now + [30000,60000,120000][watch.retries++];
           this._noteConnection(cam,"Live retry " + watch.retries);
@@ -6526,6 +6596,239 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     this._liveCheck = window.setTimeout(check,5000);
   }
 
+  _renderDigitalZoom() {
+    if (!this.config.digital_zoom || this._gridMode) return "";
+    const button=(name,icon,label)=>this._uiButton("hc-zoom-"+name,icon,label,{iconOnly:true});
+    return `<div class="hc-magnify" role="group" aria-label="Digital zoom">
+      ${this._zoom ? `${button("out","minus","Zoom out")}
+        <button id="hc-zoom-reset" class="hc-action" aria-label="Reset digital zoom" title="Reset digital zoom">1×</button>
+        ${button("in","plus","Zoom in")}${button("close","close","Exit digital zoom")}` :
+        button("open","magnify-plus-outline","Digital zoom")}
+    </div>`;
+  }
+
+  _bindDigitalZoom(available) {
+    const host=this.querySelector("#hikvision-video-host");
+    if (!host || !available) this._zoom=null;
+    if (!host) return;
+    const button=(name,fn)=>this.querySelector("#hc-zoom-"+name)?.addEventListener("click",fn);
+    const close=()=>{this._zoom=null;this.render();};
+    button("open",()=>{
+      if (this._ptzHoldActive) return;
+      this._zoom={key:this._selectedKey,scale:1,x:0,y:0,points:new Map()};
+      this.render();
+      this.querySelector("#hc-zoom-in")?.focus({preventScroll:true});
+    });
+    const z=this._zoom;
+    if (!z && !host.classList?.contains("hc-zooming")) return;
+    host.classList.toggle("hc-zooming",!!z);
+    if (!z) {
+      host.onwheel=host.onpointerdown=host.onpointermove=host.onpointerup=null;
+      host.onpointercancel=host.onlostpointercapture=host.ondblclick=host.onkeydown=null;
+      host.removeAttribute("tabindex");
+      host.removeAttribute("aria-label");
+      host.style.removeProperty("--hc-magnification");
+      return;
+    }
+    // Store pan as fractions of the viewport so the crop survives resizing.
+    const apply=(scale,x,y)=>{
+      z.scale=Math.min(8,Math.max(1,scale));
+      const bound=(z.scale-1)/2;
+      z.x=Math.max(-bound,Math.min(bound,x));
+      z.y=Math.max(-bound,Math.min(bound,y));
+      host.style.setProperty("--hc-magnification",`translate(${z.x*100}%,${z.y*100}%) scale(${z.scale})`);
+      const reset=this.querySelector("#hc-zoom-reset");
+      if (reset) reset.textContent=(Math.round(z.scale*10)/10)+"×";
+    };
+    const adjust=(ratio,from={x:0,y:0},to=from)=>{
+      const scale=Math.min(8,Math.max(1,z.scale*ratio));
+      apply(scale,to.x-(from.x-z.x)*scale/z.scale,to.y-(from.y-z.y)*scale/z.scale);
+    };
+    const center=points=>{
+      const box=host.getBoundingClientRect();
+      const [a,b=a]=points;
+      return {x:((a.x+b.x)/2-box.left)/(box.width||1)-.5,
+        y:((a.y+b.y)/2-box.top)/(box.height||1)-.5,
+        distance:Math.max(1,Math.hypot(a.x-b.x,a.y-b.y))};
+    };
+    button("in",()=>adjust(1.25));
+    button("out",()=>adjust(.8));
+    button("reset",()=>apply(1,0,0));
+    button("close",close);
+    host.tabIndex=0;
+    host.setAttribute("aria-label","Digital zoom. Scroll or pinch to zoom, drag or use arrows to pan.");
+    host.onwheel=e=>{
+      if (e.ctrlKey || !e.deltaY) return;
+      e.preventDefault();
+      adjust(e.deltaY<0?1.15:1/1.15,center([e]));
+    };
+    host.onpointerdown=e=>{
+      if (e.button!==0 || z.points.size>=2) return;
+      e.preventDefault();
+      host.setPointerCapture(e.pointerId);
+      z.points.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    };
+    host.onpointermove=e=>{
+      if (!z.points.has(e.pointerId)) return;
+      const before=center(z.points.values());
+      z.points.set(e.pointerId,{x:e.clientX,y:e.clientY});
+      const after=center(z.points.values());
+      adjust(after.distance/before.distance,before,after);
+    };
+    host.onpointerup=host.onpointercancel=host.onlostpointercapture=e=>{z.points.delete(e.pointerId);};
+    host.ondblclick=()=>apply(1,0,0);
+    host.onkeydown=e=>{
+      const dir={ArrowLeft:[1,0],ArrowRight:[-1,0],ArrowUp:[0,1],ArrowDown:[0,-1]}[e.key];
+      if (dir) apply(z.scale,z.x+dir[0]*.1,z.y+dir[1]*.1);
+      else if (e.key==="+" || e.key==="=") adjust(1.25);
+      else if (e.key==="-") adjust(.8);
+      else return;
+      e.preventDefault();
+    };
+    apply(z.scale,z.x,z.y);
+  }
+
+  _cameraFit() {
+    const cam=this.selectedCamera;
+    const a=this.getEntity(cam?.camera_entity)?.attributes;
+    const identity=a?.display_key || cam?.camera_serial || cam?.identity_revision;
+    if (!cam) return {};
+    const key="hikvision.fit."+JSON.stringify([this._hass?.user?.id,cam.entry_id,cam.channel,cam.camera_entity,identity]);
+    if (this._fitChoice?.key !== key) {
+      this._fitChoice={key};
+      this._fitChoice.temporary=!identity;
+      if (!identity) return this._fitChoice;
+      try {
+        const value=window.localStorage.getItem(key);
+        if (value) this._fitChoice.value=hikVideoFit(value);
+      } catch { /* Use the card default when browser storage is blocked. */ }
+    }
+    return this._fitChoice;
+  }
+
+  _setCameraFit(value) {
+    const choice=this._cameraFit();
+    choice.value=value==="default" ? null : hikVideoFit(value);
+    if (!choice.key || choice.temporary) return;
+    try {
+      if (choice.value) window.localStorage.setItem(choice.key,choice.value);
+      else window.localStorage.removeItem(choice.key);
+      choice.unsaved=false;
+    } catch { choice.unsaved=true; }
+  }
+
+  _videoFit() {
+    return hikVideoFit(this._cameraFit().value ?? this.config.video_fit);
+  }
+
+  _applyVideoFit(host) {
+    const fit = HIK_VIDEO_FIT[this._videoFit()];
+    const config = this._videoCardConfig;
+    if (config?.type === "picture-entity" && config.fit_mode !== fit) {
+      this._videoCardConfig = {...config, fit_mode:fit};
+      this._videoCard?.setConfig?.(this._videoCardConfig);
+    }
+    const canvas = host?.querySelector?.("canvas[aria-label='Paused recording']");
+    if (canvas) canvas.style.objectFit = fit;
+  }
+
+  _stopStreamReadings() {
+    if (this._streamReadings) window.clearTimeout(this._streamReadings.timer);
+    this._streamReadings = null;
+  }
+
+  // Read only the current player's counters while video diagnostics are visible.
+  // Never open another stream or retain the browser's full WebRTC report.
+  async _videoSample(video) {
+    const peer = video.getRootNode?.().host?._peerConnection;
+    if (peer?.getStats) {
+      try {
+        const reports = await peer.getStats();
+        for (const stat of reports.values()) {
+          if (stat.type !== "inbound-rtp" || (stat.kind || stat.mediaType) !== "video") continue;
+          return {source:peer, connection:"WebRTC", id:stat.id, time:stat.timestamp, bytes:stat.bytesReceived,
+            frames:stat.framesDecoded, fps:stat.framesPerSecond};
+        }
+      } catch { /* Some HA players only expose the video element. */ }
+    }
+    const quality = video.getVideoPlaybackQuality?.();
+    return {source:video.srcObject || video.currentSrc, time:performance.now(),
+      frames:quality ? quality.totalVideoFrames - (quality.droppedVideoFrames || 0) : video.webkitDecodedFrameCount,
+      bytes:video.webkitVideoDecodedByteCount || undefined};
+  }
+
+  _videoRates(sample, previous) {
+    const elapsed = sample.time - previous?.time;
+    const comparable = sample.source === previous?.source && sample.id === previous?.id &&
+      elapsed > 0 && elapsed < 10000;
+    const delta = key => comparable && Number.isFinite(sample[key]) && sample[key] >= previous[key]
+      ? (sample[key] - previous[key]) / elapsed : null;
+    const frames = delta("frames"), bytes = delta("bytes");
+    const fps = Number.isFinite(sample.fps) ? sample.fps : frames == null ? null : frames * 1000;
+    return {fps:fps == null ? "—" : Math.round(fps*10)/10 + " FPS",
+      bitrate:bytes == null ? "—" : Math.round(bytes*8) + " kbps"};
+  }
+
+  _watchStreamReadings() {
+    const panel = this.querySelector("[data-stream-readings], [data-quality-overlay]");
+    if (!panel || !this.isConnected || this._gridMode) return this._stopStreamReadings();
+    const key = this._videoSignature;
+    const current = this._streamReadings;
+    const paint = values => {
+      for (const name of ["resolution","fps","bitrate"]) {
+        const slot = this.querySelector(`[data-stream-value="${name}"]`);
+        if (slot) slot.textContent = values[name] || "—";
+      }
+      const connection=this.querySelector('[data-stream-value="connection"]');
+      if (connection) connection.textContent=values.connection || "Unconfirmed";
+      const badge=this.querySelector("[data-quality-overlay]");
+      if (badge) {
+        const health=this._liveHealth;
+        const status=health && health.signature===key ? health.status : "";
+        const label=status && status!=="Playing" && status!=="Connecting" ? status :
+          values.resolution ? "Live" : "Connecting";
+        badge.dataset.state=label;
+        badge.textContent=[label,values.connection,values.resolution?.split(" · ")[0],values.fps,values.bitrate]
+          .filter(v=>v && v!=="—").join(" · ");
+      }
+    };
+    if (current && current.key === key) {
+      if (current.panel !== panel) {
+        current.panel = panel;
+        paint(current.values);
+      }
+      return;
+    }
+    this._stopStreamReadings();
+    const watch = this._streamReadings = {panel,key,values:{}};
+    const active = () => this._streamReadings === watch && this.isConnected && key === this._videoSignature;
+    const tick = async () => {
+      if (!active()) return;
+      const host = this.querySelector("#hikvision-video-host");
+      const video = this._findNestedSelector(host,"video");
+      const values = {};
+      let sample;
+      try {
+        if (video?.readyState >= 2 && !video.error && !video.ended) {
+          values.resolution = hikResolution(video.videoWidth,video.videoHeight);
+          if (!video.paused) {
+            sample = await this._videoSample(video);
+            if (!active()) return;
+            values.connection=sample.connection;
+            Object.assign(values,this._videoRates(sample,watch.video === video ? watch.sample : null));
+          }
+        }
+      } catch { /* Missing metrics must not interrupt playback. */ }
+      if (!active()) return;
+      if (video === this._findNestedSelector(host,"video")) {
+        Object.assign(watch,{video,sample,values});
+        paint(values);
+      }
+      watch.timer = window.setTimeout(tick,1500);
+    };
+    tick();
+  }
+
   _freezeRecording(host) {
     // Keep only the decoded frame in this player. No image export, persistent
     // storage or background video connection is needed while paused.
@@ -6537,7 +6840,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       frame.width = Math.max(1, Math.round(video.videoWidth * scale));
       frame.height = Math.max(1, Math.round(video.videoHeight * scale));
       frame.setAttribute("aria-label", "Paused recording");
-      frame.style.objectFit = "contain";
+      frame.style.objectFit = HIK_VIDEO_FIT[this._videoFit()];
       const outer = host.getBoundingClientRect();
       const box = video.getBoundingClientRect();
       if (outer.width && outer.height && box.width && box.height) {
@@ -6555,7 +6858,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           width: `${100 * box.width / outer.width}%`,
           height: responsive ? "auto" : `${100 * box.height / outer.height}%`,
           ...(responsive ? {
-            aspectRatio: `${video.videoWidth} / ${video.videoHeight}`,
+            aspectRatio: style.aspectRatio === "auto" ? `${video.videoWidth} / ${video.videoHeight}` : style.aspectRatio,
             maxHeight: "var(--video-max-height, calc(100vh - 97px))",
           } : {}),
           objectFit: style.objectFit,
@@ -6578,6 +6881,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     const host = this.querySelector("#hikvision-video-host");
     if (!host) return;
 
+    this._applyVideoFit(host);
     const requestedMode = String(streamMode || this.config.video_mode || "rtsp_direct").toLowerCase();
     const useSnapshot = !playbackMode && requestedMode === "snapshot";
     const source = {
@@ -6654,13 +6958,16 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     mount.promise = Promise.resolve().then(() => window.loadCardHelpers()).then(async (helpers) => {
       if (!active()) return;
       try {
-        const videoCard = await helpers.createCardElement({
+        const config = {
           type: "picture-entity",
           entity: cameraEntityId,
           camera_view: useSnapshot ? "auto" : "live",
+          aspect_ratio: "16:9",
+          fit_mode: HIK_VIDEO_FIT[this._videoFit()],
           show_name: false,
           show_state: false,
-        });
+        };
+        const videoCard = await helpers.createCardElement(config);
         if (!active()) {
           if (typeof videoCard.remove === "function") videoCard.remove();
           return;
@@ -6669,16 +6976,20 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
         host.innerHTML = "";
         host.appendChild(videoCard);
         this._videoCard = videoCard;
+        this._videoCardConfig = config;
+        this._applyVideoFit(host);
         this._pushDebug("video", "info", "video_card_ready", "Video card created successfully", { camera_entity: cameraEntityId || "", snapshot_mode: useSnapshot }, "frontend");
         this._observeMediaElement(host);
         this._syncMediaAudio();
       } catch (err) {
         if (!active()) return;
+        if (this._fallbackFromHD()) return;
         this._pushDebug("video", "error", "video_card_failed", "Unable to create live video card", { error: String(err?.message || err) }, "frontend");
         host.innerHTML = `<div class="hik-empty" role="alert">Unable to create live video card <button type="button" class="hc-action" data-video-retry>Retry</button></div>`;
       }
     }).catch((err) => {
       if (!active()) return;
+      if (this._fallbackFromHD()) return;
       this._pushDebug("video", "error", "card_helpers_failed", "Unable to load card helpers", { error: String(err?.message || err || "unknown") }, "frontend");
       host.innerHTML = `<div class="hik-empty" role="alert">Unable to load card helpers <button type="button" class="hc-action" data-video-retry>Retry</button></div>`;
     }).finally(() => {
@@ -6697,19 +7008,17 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
 
     const entityId = String(refs.camera || "");
     if (!entityId) return;
-    const now = Date.now();
     const state = this._configuredStreamPreferenceState || (this._configuredStreamPreferenceState = {});
     const currentMode = String(camAttrs?.stream_mode || streamAttrs?.stream_mode || "").toLowerCase();
     const currentChannel = this._normalizeConfiguredStreamChannel(camAttrs?.stream_profile || streamAttrs?.stream_profile || "");
 
     const maybeApply = (kind, desired, current, service, payloadKey) => {
-      if (!desired || desired === "auto" || current === desired) {
-        delete state[`${entityId}:${kind}`];
-        return;
-      }
-      const entry = state[`${entityId}:${kind}`];
-      if (entry && entry.desired === desired && (now - Number(entry.requestedAt || 0)) < 8000) return;
-      state[`${entityId}:${kind}`] = { desired, requestedAt: now };
+      // Apply YAML once per camera identity. Later manual selections and
+      // changes from other viewers must not start a profile-switch loop.
+      const key = JSON.stringify([entityId,camAttrs.identity_revision,kind]);
+      if (!desired || desired === "auto" || state[key] === desired) return;
+      state[key] = desired;
+      if (current === desired) return;
       this._pushDebug("service", "info", `configured_${kind}_requested`, `Applying configured ${kind.replace(/_/g, " ")}`, {
         entity_id: entityId,
         desired,
@@ -7896,11 +8205,94 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     });
   }
 
+  _qualityRows(profile) {
+    const rows=this.cameras.map(cam=>{
+      const a=this.getEntity(cam.camera_entity)?.attributes || {};
+      const p=profile==="active" ? a.stream_profile : profile;
+      const s=a.stream_settings?.[p] || (p===a.stream_profile ? {
+        width:a.stream_width,height:a.stream_height,max_frame_rate:a.stream_max_frame_rate,
+        bitrate_mode:a.stream_bitrate_mode,constant_bitrate:a.stream_bitrate,video_codec:a.stream_video_codec
+      } : {});
+      const fps=Number(s.max_frame_rate)/100;
+      const rate=Number(s.constant_bitrate);
+      return {cam,profile:p,values:[hikResolution(s.width,s.height),
+        fps>0 ? fps+" FPS" : String(s.max_frame_rate)==="0" ? "Auto" : "—",
+        rate>0 ? rate+" kbps"+(s.bitrate_mode==="VBR"?" cap":"") : "—",
+        s.bitrate_mode || "—",s.video_codec || "—"]};
+    });
+    // Compute a majority per metric, ignoring unknown settings and ties.
+    const groups=new Map();
+    for (const row of rows) {
+      const key=JSON.stringify([row.cam.entry_id,row.profile]);
+      if (!groups.has(key)) groups.set(key,row.values.map(()=>({counts:new Map(),total:0,max:0})));
+      const metrics=groups.get(key);
+      row.values.forEach((value,i)=>{
+        if (value==="—") return;
+        const metric=metrics[i], count=(metric.counts.get(value)||0)+1;
+        metric.total++;
+        metric.counts.set(value,count);
+        if (count>metric.max) { metric.max=count; metric.common=value; }
+      });
+    }
+    for (const row of rows) {
+      const metrics=groups.get(JSON.stringify([row.cam.entry_id,row.profile]));
+      row.different=row.values.map((value,i)=>value!=="—" &&
+        metrics[i].max>metrics[i].total/2 && metrics[i].common!==value);
+    }
+    return rows;
+  }
+
+  _renderQuality() {
+    const esc=v=>this.escapeHtml(String(v));
+    const profile=this._qualityProfile || "sub";
+    const rows=this._qualityRows(profile);
+    const offline=this._unavailableCameras();
+    const labels=["Resolution","Max FPS","Bitrate","Mode","Codec"];
+    const differences=rows.filter(r=>r.different.some(Boolean)).length;
+    return `<section class="hc-sheet hc-quality" aria-label="Stream quality">
+      <div class="hc-row"><strong>Stream quality</strong>${this._uiButton("hc-quality-back","chevron-left","Back")}</div>
+      <div class="hc-row"><div class="hc-pair">${[["sub","Sub"],["main","Main"],["active","Active"]].map(([id,label])=>
+        this._uiButton("hc-quality-"+id,"video-outline",label,{active:profile===id})).join("")}</div>
+        <span class="hc-secondary">${rows.length} available · ${offline.length} unavailable</span></div>
+      <p class="hc-secondary">Recorder settings · ${differences ? (differences===1 ? "1 camera differs" : differences+" cameras differ")+" from the majority for this profile on the same recorder." :
+        "Differences from a majority are highlighted."} No additional streams are opened.</p>
+      <div class="hc-compare"><div class="hc-compare-head"><b>Camera</b>${labels.map(l=>`<b>${l}</b>`).join("")}</div>
+        ${rows.map(({cam,values,different,profile:p},i)=>`<div class="hc-compare-row">
+          <button type="button" class="hc-action" data-quality-camera="${i}">${esc(cam.channel)} · ${esc(cam.name)}${profile==="active" ? " · "+esc(p || "—") : ""}</button>
+          ${values.map((v,j)=>`<span class="${different[j]?"hc-warn":""}"><small>${labels[j]}</small>${different[j]?'<span title="Differs from majority">● </span>':""}${esc(v)}</span>`).join("")}
+        </div>`).join("")}
+        ${offline.map(c=>`<div class="hc-row"><span>${esc(c.name)}</span><span class="hc-secondary">${esc(c.reason)}</span></div>`).join("")}
+      </div>
+      <p class="hc-secondary">Select a camera to view its stream details. A dash means no setting was reported.</p>
+    </section>`;
+  }
+
+  _bindQuality() {
+    const on=(key,fn)=>this.querySelector("#hc-quality-"+key)?.addEventListener("click",fn);
+    on("open",()=>this._toggleVideoAccessoryPanel("quality"));
+    on("back",()=>this._toggleVideoAccessoryPanel("more"));
+    for (const profile of ["main","sub","active"]) on(profile,()=>{this._qualityProfile=profile;this.render();});
+    on("toggle",()=>{this._qualityOverride=!(this._qualityOverride ?? this.config.show_quality_overlay);this.render();});
+    this.querySelectorAll("[data-quality-camera]").forEach(button=>{
+      const cam=this.cameras[Number(button.dataset.qualityCamera)];
+      button.onclick=()=>{
+        if (!cam) return;
+        if (this._gridMode) {
+          this._gridMode=false;
+          this._cleanupGridVideoCards();
+        }
+        this._selectKnownCamera(cam);
+        if (this._selectedKey===this._cameraKey(cam)) this._toggleVideoAccessoryPanel("stream_info");
+      };
+    });
+  }
+
   _renderMore(versions, dvr, storageEnabled, mode, profile, active) {
     const tool = (key, icon, label) => this._uiButton(`hik-overlay-${key}-toggle`, icon, label);
     return `<section class="hc-sheet" aria-label="More tools">
       <div class="hc-tools">
         ${this._uiButton("hc-health","heart-pulse","System health")}
+        ${this.config.show_stream_info !== false ? this._uiButton("hc-quality-open","chart-box-outline","Stream quality") : ""}
         ${this._speakerTargets().length ? this._uiButton("hc-sp-open","bullhorn-outline","Camera speakers") : ""}
         ${this.config.show_alarm_dashboard !== false || this.config.show_audio_sentinel !== false ? this._uiButton("hc-events","timeline-clock-outline","Event centre") : ""}
         ${this.config.show_audio_controls !== false || this.config.show_audio_sentinel !== false ? tool("audio-console","waveform","Audio") : ""}
@@ -8139,7 +8531,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       if (this._ptzHoldActive) this.stopMove();
       this._cancelRefocus();
     }
-    this._applyConfiguredStreamPreferences(refs, camAttrs, stream, playbackActive);
+    if (!this._isVideoFullscreen()) this._applyConfiguredStreamPreferences(refs, camAttrs, stream, playbackActive);
     const talkAvailable = this._supportsTalkback();
     const accent = this.normalizeColor(this.config.accent_color);
     const panelTint = Math.max(0, Math.min(24, Number(this.config.panel_tint ?? 8)));
@@ -8163,9 +8555,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       ["Serial", this.pickValue([info, camAttrs], ["serial_number", "serial"], "-")],
     ];
     const cameraInfoControlRows = [
-      ["Stream state", streamEntity?.state || cameraEntity?.state || "-"],
+      ["Camera state", cameraEntity?.state || "-"],
       ["Online", online ? "Connected" : connectionLabel],
-      ["Current mode", videoMethod || "-"],
+      ["Configured mode", videoMethod || "-"],
       ["Profile", streamProfileLabel],
       ["Control method", ptzMode || "-"],
       ["PTZ capability", ptzCapabilityMode || "-"],
@@ -8204,6 +8596,11 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       (!this._gridMode && playbackPanelSupported && (this._playbackOverlayVisible || playbackActive) ? "playback" :
        allowControls && this._controlsVisible && !this._gridMode && !playbackActive ? "ptz" : "");
     const emptyPlayback = pane === "playback" && !playbackActive;
+    const canZoom = this.config.digital_zoom && !this._gridMode && !emptyPlayback;
+    if (!canZoom || this._zoom?.key!==this._selectedKey) this._zoom=null;
+    this._hdEntity = playbackActive || emptyPlayback || streamMode==="snapshot" ? null : this._fullscreenSource(cam,camAttrs);
+    const qualityOverlay = !this._gridMode && !emptyPlayback && !playbackActive && streamMode!=="snapshot" &&
+      (this._qualityOverride ?? this.config.show_quality_overlay) === true;
     const action = (...args) => this._uiButton(...args);
     const cameraName = cam.name || cameraInfoName || `Camera ${cameraInfoChannel}`;
     const customTitle = this.config.title && this.config.title !== "ha-hikvision-bridge-card" ? this.config.title : "";
@@ -8234,7 +8631,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
               <span class="hik-storage-terminal-heading">Stream mode</span>
             </div>
             <div class="hik-storage-terminal-actions">
-              <span class="hik-storage-terminal-badge">${this.escapeHtml(videoMethod || "-")}</span>
+              <span class="hik-storage-terminal-badge">CH ${this.escapeHtml(cameraInfoChannel)} · ${this.escapeHtml(cameraName)}</span>
               <button type="button" class="hik-video-media-btn" id="hik-stream-mode-overlay-close" title="Close stream mode info" aria-label="Close stream mode info">
                 <ha-icon icon="mdi:close"></ha-icon>
               </button>
@@ -8243,11 +8640,11 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           <div class="hik-storage-terminal-body">
             <div class="hik-storage-terminal-grid">
               <div class="hik-storage-terminal-card">
-                <div class="hik-storage-terminal-kicker">stream mode</div>
+                <div class="hik-storage-terminal-kicker">Home Assistant player</div>
                 <div class="hik-select-group" style="margin-bottom:12px;">
                   <div class="hik-select-wrap">
                     <ha-icon icon="mdi:transit-connection-variant"></ha-icon>
-                    <label for="streamMode-terminal" style="font-size:12px; opacity:0.8;">Stream mode</label>
+                    <label for="streamMode-terminal" style="font-size:12px; opacity:0.8;">Requested mode</label>
                   </div>
                   <div class="hik-select-wrap">
                     <select id="streamMode-terminal" class="hik-select">
@@ -8259,25 +8656,26 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
                     </select>
                   </div>
                 </div>
-                ${this.buildMetaGrid([
-                  ["Current mode", videoMethod],
-                  ["Requested mode", streamMode || "-"],
-                  ["Player", "Home Assistant camera"],
-                  ["RTSP source", streamMode === "webrtc_direct" || streamMode === "rtsp_direct" ? "Direct RTSP" : streamMode === "snapshot" ? "Camera snapshot" : "ISAPI RTSP"],
-                  ["Live view", streamMode === "snapshot" ? "Snapshot" : "Live"],
-                  ["Card helper", "picture-entity"],
-                  ["Camera entity", entityName],
-                ])}
+                ${this._gridMode ? '<div class="hc-secondary">Open one camera to check the browser connection.</div>' :
+                  streamMode==="snapshot" && !playbackActive ? '<div class="hc-secondary">Snapshot mode uses still images.</div>' :
+                  `<div class="hik-meta" data-stream-readings>
+                    <div><b>Browser connection</b><span data-stream-value="connection">Unconfirmed</span></div>
+                    <div><b>Decoded resolution</b><span data-stream-value="resolution">—</span></div>
+                  </div>
+                  <div class="hc-secondary hc-fit-hint">WebRTC is confirmed only when this player reports incoming video over WebRTC.</div>`}
               </div>
               <div class="hik-storage-terminal-card">
-                <div class="hik-storage-terminal-kicker">stream routing</div>
+                <div class="hik-storage-terminal-kicker">Recorder live source</div>
                 ${this.buildMetaGrid([
-                  ["Profile", streamProfileLabel],
-                  ["Stream state", streamEntity?.state || cameraEntity?.state || "-"],
-                  ["Stream ID", camAttrs.stream_id || stream.stream_id || info.stream_id || "-"],
-                  ["Transport", camAttrs.stream_transport || stream.transport || "-"],
-                  ["Audio codec", camAttrs.stream_audio_codec || stream.audio_codec || "-"],
+                  ["Camera", cameraName],
+                  ["Channel", cameraInfoChannel],
+                  ["Profile", this._hdEntity ? "Main-stream · Fullscreen" : streamProfileLabel],
+                  ["Stream ID", this._hdEntity ? camAttrs.main_stream_id : camAttrs.stream_id || stream.stream_id || info.stream_id || "-"],
+                  ["Preferred source", this._hdEntity || streamMode==="webrtc_direct" || streamMode==="rtsp_direct" ? "Direct RTSP" : streamMode==="snapshot" ? "Snapshot" : "ISAPI RTSP"],
+                  ["Audio codec", this._hdEntity ? "—" : camAttrs.stream_audio_codec || stream.audio_codec || "-"],
+                  ["Camera entity", this._hdEntity || entityName],
                 ])}
+                <div class="hc-secondary hc-fit-hint">Home Assistant can deliver an RTSP source to your browser over WebRTC. Entity IDs may retain an older camera name.</div>
               </div>
             </div>
           </div>
@@ -8322,6 +8720,10 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
 
     const audioConsoleOverlayContent = this._renderAudioConsoleOverlay(refs, streamMode, playbackActive, playbackPanelSupported && this.config.show_playback_panel !== false);
 
+    const configuredRate = camAttrs.stream_max_frame_rate ?? stream.max_frame_rate;
+    const maxFps = configuredRate == null ? Number(stream.frame_rate) : Number(configuredRate)/100;
+    const bitrateMode = camAttrs.stream_bitrate_mode || stream.bitrate_mode;
+    const bitrate = Number(camAttrs.stream_bitrate || stream.constant_bitrate || stream.bitrate);
     const streamInfoOverlayContent = this.config.show_stream_info !== false && this._videoAccessoryPanel === "stream_info" ? `
       <div class="hik-storage-terminal-overlay" role="dialog" aria-modal="false" aria-label="Stream info overlay">
         <div class="hik-storage-terminal-shell">
@@ -8342,7 +8744,30 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           <div class="hik-storage-terminal-body">
             <div class="hik-storage-terminal-grid">
               <div class="hik-storage-terminal-card">
-                <div class="hik-storage-terminal-kicker">channel stream</div>
+                <div class="hik-storage-terminal-kicker">Player</div>
+                <div class="hc-fields">
+                  <label>Video sizing
+                    <select id="hc-video-fit" class="hik-select">${hikFitOptions(this._videoFit())}</select>
+                  </label>
+                </div>
+                <div class="hc-secondary hc-fit-hint">${this._videoFit() === "fill" ? "Fills the window by cropping the edges." :
+                  this._videoFit() === "stretch" ? "Fills the window by changing the proportions." :
+                  "Keeps the entire image in view."} ${this._cameraFit().unsaved || this._cameraFit().temporary ? "Session only." :
+                  this._cameraFit().value ? "Saved for this camera in this browser." : "Using the card default."}</div>
+                <div class="hc-pair">
+                  ${this._uiButton("hc-fit-default","restore","Use default",{disabled:!this._cameraFit().value})}
+                  ${this._uiButton("hc-quality-toggle","chart-line","Live stats",{active:!!(this._qualityOverride ?? this.config.show_quality_overlay)})}
+                </div>
+                <div class="hik-meta" data-stream-readings>
+                  <div><b>Browser connection</b><span data-stream-value="connection">Unconfirmed</span></div>
+                  <div><b>Decoded resolution</b><span data-stream-value="resolution">—</span></div>
+                  <div><b>Frame rate</b><span data-stream-value="fps">—</span></div>
+                  <div><b>Video bitrate</b><span data-stream-value="bitrate">—</span></div>
+                </div>
+                <div class="hc-secondary hc-fit-hint">Measured in this browser. A dash means no reading is available yet.</div>
+              </div>
+              <div class="hik-storage-terminal-card">
+                <div class="hik-storage-terminal-kicker">Recorder settings</div>
                 <div class="hik-select-group" style="margin-bottom:12px;">
                   <div class="hik-select-wrap">
                     <ha-icon icon="mdi:camera-switch"></ha-icon>
@@ -8357,14 +8782,16 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
                 </div>
                 ${this.buildMetaGrid([
                   ["Profile", streamProfileLabel],
-                  ["Stream", streamEntity?.state || cameraEntity?.state || "-"],
+                  ["Camera state", cameraEntity?.state || "-"],
                   ["Stream ID", camAttrs.stream_id || stream.stream_id || info.stream_id || "-"],
-                  ["Transport", camAttrs.stream_transport || stream.transport || "-"],
-                  ["Bitrate mode", camAttrs.stream_bitrate_mode || stream.bitrate_mode || "-"],
-                    ["Resolution", width && height ? `${width} × ${height}` : "Unknown"],
-                    ["Video codec", camAttrs.stream_video_codec || stream.video_codec || "Unknown"],
-                  ["Bitrate", camAttrs.stream_bitrate || stream.constant_bitrate || stream.bitrate || "-"],
-                  ["Max frame rate", camAttrs.stream_max_frame_rate || stream.max_frame_rate || stream.frame_rate || "-"],
+                  ["Recorder transport", camAttrs.stream_transport || stream.transport || "-"],
+                  ["Bitrate mode", bitrateMode || "—"],
+                  ["Resolution", hikResolution(width,height)],
+                  ["Video codec", camAttrs.stream_video_codec || stream.video_codec || "Unknown"],
+                  [String(bitrateMode).toUpperCase()==="VBR" ? "Bitrate cap" : "Bitrate",
+                    Number.isFinite(bitrate) && bitrate > 0 ? bitrate+" kbps" : "—"],
+                  ["Max frame rate", Number.isFinite(maxFps) && maxFps>0 ? maxFps+" FPS" :
+                    String(configuredRate)==="0" ? "Auto" : "—"],
                   ["Audio codec", camAttrs.stream_audio_codec || stream.audio_codec || "-"],
                 ])}
               </div>
@@ -9135,6 +9562,36 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           .hc-feed-status { position:absolute; z-index:4; top:10px; right:10px; max-width:calc(50% - 10px);
             display:flex; flex-flow:row-reverse wrap; align-items:flex-start; gap:6px; pointer-events:none; }
           .hc-feed-status .hc-sound { position:static; max-width:100%; }
+          .hc-live-stats { position:absolute; right:10px; top:48px; max-width:calc(100% - 20px); z-index:4;
+            padding:5px 9px; border-radius:10px; font:600 12px/1.35 system-ui; font-variant-numeric:tabular-nums;
+            color:#e6fbff; background:rgba(7,17,26,.82); pointer-events:none; }
+          .hc-live-stats[data-state="Stalled"] { color:#ffcb79; }
+          .hc-magnify { position:absolute; z-index:6; left:50%; top:6px; transform:translateX(-50%);
+            display:flex; align-items:center; gap:3px; padding:3px; border-radius:24px; background:rgba(8,16,24,.76); }
+          .hc-shell .hc-magnify .hc-action { min-width:36px; min-height:36px; padding:5px; border-radius:20px; color:white;
+            background:transparent; border:0; font-size:13px; }
+          .hc-magnify #hc-zoom-reset { font-variant-numeric:tabular-nums; min-width:46px; }
+          @media (hover:hover) {
+            .hik-video-block:not(:hover):not(:focus-within) .hc-magnify:has(#hc-zoom-open) { opacity:0; }
+          }
+          #hikvision-video-host.hc-zooming { touch-action:none; cursor:grab; overflow:hidden; user-select:none; }
+          #hikvision-video-host.hc-zooming:active { cursor:grabbing; }
+          #hikvision-video-host.hc-zooming > * { pointer-events:none; transform:var(--hc-magnification); transform-origin:center; }
+          .hc-compare { margin-top:12px; }
+          .hc-compare-head,.hc-compare-row { display:grid; grid-template-columns:1.55fr 1.35fr .85fr 1.2fr .6fr .6fr;
+            align-items:center; font-size:13px; gap:10px; padding:9px 0; border-bottom:1px solid var(--hc-line); }
+          .hc-compare-row > * { min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+          .hc-compare-row small { display:none; }
+          .hc-compare-head,.hc-compare-row small { color:var(--hc-muted); }
+          .hc-shell .hc-compare-row button { white-space:normal; text-align:start; justify-content:start; }
+          @container hik-card (max-width:800px) {
+            .hc-compare-head { display:none; }
+            .hc-compare-row { grid-template-columns:repeat(auto-fit,minmax(min(114px,100%),1fr)); }
+            .hc-compare-row button { grid-column:1/-1; }
+            .hc-compare-row small { display:block; margin-bottom:3px; }
+            .hc-quality > .hc-row { flex-wrap:wrap; }
+            .hc-shell .hc-quality .hc-pair { flex-wrap:wrap; }
+          }
           .hc-feed,.hc-media { color:white; background:rgba(12,20,32,.8); border-radius:12px; }
           .hc-feed { font-weight:600; font-size:12px; padding:5px 10px; max-width:100%; text-wrap:balance; }
           .hc-feed::before { content:""; display:inline-block; border-radius:100%; width:8px; height:8px; margin-right:6px; background:#ffbf51; }
@@ -9244,6 +9701,8 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           .hc-dock :is(.hik-alarm-terminal-kicker,.hik-storage-terminal-kicker)::first-letter { text-transform:uppercase; }
           .hc-dock .hik-meta b { color:var(--hc-muted); font-size:12px; }
           .hc-dock .hik-meta span { font-size:14px; }
+          .hc-dock .hc-fit-hint { margin-block:10px 16px; font-size:13px; }
+          .hc-dock [data-stream-readings] span { font-variant-numeric:tabular-nums; font-weight:650; }
           .hc-dock :is(.hik-alarm-terminal-badge,.hik-storage-terminal-badge) { background:var(--hc-layer); border-color:var(--hc-line); font-size:12px; }
           .hc-dock .hik-alarm-value { background:var(--hc-layer); }
           .hc-dock .is-alert,.hc-dock .hik-alarm-value.warn { color:var(--hc-red); }
@@ -9435,7 +9894,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
                 ${showStatusPillsRow ? `<div class="hc-secondary hc-meta">
                   <span>CH ${this.escapeHtml(cameraInfoChannel.padStart(2,"0"))}</span>
                   ${recorder ? `<span>${this.escapeHtml(recorder)}</span>` : ""}
-                  <span>${this.escapeHtml(videoMethod)}</span><span>${this.escapeHtml(streamProfileLabel)}</span>
+                  <span>${this.escapeHtml(videoMethod)}</span><span>${this._hdEntity ? "Fullscreen HD" : this.escapeHtml(streamProfileLabel)}</span>
                 </div>` : ""}
               </div>
               ${cameras.length > 1 ? `<div class="hc-pair hc-view-switch">
@@ -9449,10 +9908,12 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
                   ${this._gridMode ? this._renderGridView() : emptyPlayback
                     ? '<div id="hc-playback-empty" aria-hidden="true"></div>'
                     : '<div id="hikvision-video-host"></div>'}
+                  ${qualityOverlay ? '<span class="hc-live-stats" data-quality-overlay>Connecting</span>' : ""}
+                  ${canZoom ? this._renderDigitalZoom() : ""}
                   ${voiceNotice && talkAvailable ? (talkActive
                     ? `<span class="hc-voice" role="status">${this.escapeHtml(voiceNotice)}</span>`
                     : `<button type="button" id="hc-dismiss-voice" class="hc-voice" title="Dismiss Talk message">${this.escapeHtml(voiceNotice)} ×</button>`) : ""}
-                  ${controls ? controls.pad : ""}
+                  ${controls && !this._zoom ? controls.pad : ""}
                   ${isMiniMode ? `
                   ${soundCaption}
                   <div class="hik-video-media-overlay${miniPtz ? " has-ptz" : ""}">
@@ -9525,6 +9986,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
             ${pane === "playback" ? this._renderRecording(camAttrs,playbackState,playbackPresets,playbackActive) : ""}
             ${pane === "more" ? this._renderMore(versionInfo,dvr,storagePanelSupported,streamMode,streamProfile,playbackActive) : ""}
             ${pane === "health" ? this._renderHealth(versionInfo,refs,globalRefs) : ""}
+            ${pane === "quality" && this.config.show_stream_info !== false ? this._renderQuality() : ""}
             ${pane === "speakers" ? this._renderSpeakers() : ""}
             ${pane === "events" ? this._renderEvents() : ""}
             ${this._videoAccessoryPanel && pane !== "more" ? `<section class="hc-dock">
@@ -9588,11 +10050,13 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       if (this._videoCard || this._videoMount || this._videoSignature) this._cleanupVideoCard();
       this._videoSignature = null;
     } else {
-      this.renderVideo(refs.camera, streamMode, playbackActive, playbackIndicator.paused,
+      this.renderVideo(this._hdEntity || refs.camera, streamMode, playbackActive, playbackIndicator.paused,
         camAttrs.playback_requested_time, !!(playbackState.seekToken || playbackState.requestBusy));
       if (!unchanged) this._syncMediaAudio();
     }
     this._watchRecording(playbackState, playbackActive);
+    if (qualityOverlay || ((streamInfoOverlayContent || streamModeOverlayContent) && !isMiniMode && !emptyPlayback)) this._watchStreamReadings();
+    else if (this._streamReadings) this._stopStreamReadings();
     this._syncMiniCameraCycle({ playbackActive });
     if (unchanged) {
       if (this._gridMode) this._gridVideoCards.forEach(card => { card.hass = this._hass; });
@@ -9600,6 +10064,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       return;
     }
     this._bindMiniOverlayInteractions();
+    this._bindDigitalZoom(canZoom);
 
     const messageList = this.querySelector(".hc-message-list");
     if (messageList && messageOffset) messageList.scrollTop = messageOffset;
@@ -9626,6 +10091,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     this.querySelector("#hc-details")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("alarm"));
     this.querySelector("#hc-more")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("more"));
     this._bindHealth(versionInfo,refs,globalRefs);
+    this._bindQuality();
     this._bindSpeakers();
     this._bindEvents();
     this._bindStrip();
@@ -9633,6 +10099,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     this.querySelector(".hc-advanced")?.addEventListener("toggle", e => { this._lensOpen = e.target.open; });
     this.querySelector(".hc-diagnostics")?.addEventListener("toggle", e => { this._diagnosticsOpen = e.target.open; });
     if (shell) shell.onkeydown = ev => {
+      if (ev.key==="Escape" && this._zoom) { this._zoom=null; this.render(); return; }
       if (ev.key !== "Escape" || !pane || isMiniMode) return;
       this._controlsVisible = false;
       this._playbackOverlayVisible = false;
@@ -9793,6 +10260,14 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     }
 
     const streamProfileSelect = this.querySelector("#streamProfile");
+    this.querySelector("#hc-fit-default")?.addEventListener("click",()=>{
+      this._setCameraFit("default");
+      this.render();
+    });
+    this.querySelector("#hc-video-fit")?.addEventListener("change", e => {
+      this._setCameraFit(e.target.value);
+      this.render();
+    });
     const streamProfileOverlay = this.querySelector("#streamProfile-overlay");
     const applyStreamProfile = (value) => {
       this._hass.callService("ha_hikvision_bridge", "set_stream_profile", {
@@ -10349,6 +10824,9 @@ class HikvisionPTZCardEditor extends HTMLElement {
                 <option value="snapshot" ${videoMode === "snapshot" ? "selected" : ""}>Snapshot</option>
               </select>
             `, "Choose the preferred stream transport for live video.")}
+            ${this._field("video_fit", "Video sizing", `
+              <select id="video_fit" style="width:100%;">${hikFitOptions(this.config.video_fit)}</select>
+            `, "Fit shows the entire image. Fill crops the edges. Stretch changes the proportions.")}
             ${this._field("stream_mode", "Configured stream mode", `
               <select id="stream_mode" style="width:100%;">
                 <option value="auto" ${configuredStreamMode === "auto" ? "selected" : ""}>Follow backend state</option>
@@ -10464,6 +10942,9 @@ class HikvisionPTZCardEditor extends HTMLElement {
             ${this.rowCheckbox("show_status_pills", "Show status summary", this.config.show_status_pills !== false)}
             ${this.rowCheckbox("show_camera_info", "Show camera info", this.config.show_camera_info !== false)}
             ${this.rowCheckbox("show_stream_info", "Show stream info", this.config.show_stream_info !== false)}
+            ${this.rowCheckbox("fullscreen_hd", "Automatic fullscreen HD", this.config.fullscreen_hd === true, "Requires separate main-stream cameras in bridge options. Only this viewer switches.")}
+            ${this.rowCheckbox("show_quality_overlay", "Show live video statistics", this.config.show_quality_overlay === true, "Show player health, decoded size, FPS and bitrate when available.")}
+            ${this.rowCheckbox("digital_zoom", "Show digital zoom", this.config.digital_zoom !== false, "Enable the magnifier for local zoom and pan without moving the camera.")}
             ${this.rowCheckbox("show_stream_mode_info", "Show stream mode info", this.config.show_stream_mode_info !== false)}
             ${this.rowCheckbox("show_alarm_dashboard", "Show alarm dashboard", this.config.show_alarm_dashboard !== false)}
             ${this.rowCheckbox("show_dvr_info", "Show NVR system info", this.config.show_dvr_info !== false)}
@@ -10491,13 +10972,14 @@ class HikvisionPTZCardEditor extends HTMLElement {
     });
     [
       "layout", "theme", "show_audio_sentinel",
-      "title", "video_mode", "stream_mode", "stream_channel", "controls_mode", "card_mode", "accent_color", "panel_tint",
+      "title", "video_mode", "video_fit", "stream_mode", "stream_channel", "controls_mode", "card_mode", "accent_color", "panel_tint",
       "speed", "ptz_duration", "ptz_repeat_delay", "speed_position",
       "lens_step", "lens_duration", "refocus_step",
       "playback_presets", "talk_mode", "speaker_default", "volume_default", "audio_boost",
       "show_playback_panel", "show_audio_controls", "show_talkback", "mute_during_talk",
       "grid_source", "channel_zero_layout", "auto_discover", "show_title", "show_camera_chips", "mini_camera_cycle_seconds", "show_status_pills",
       "show_camera_info", "show_stream_info", "show_stream_mode_info", "show_alarm_dashboard",
+      "fullscreen_hd", "show_quality_overlay", "digital_zoom",
       "show_dvr_info", "show_storage_info", "show_position_info",
       "debug_enabled",
       "max_pan_steps", "max_tilt_steps", "max_zoom_steps", "return_step_delay",
@@ -10530,6 +11012,7 @@ class HikvisionPTZCardEditor extends HTMLElement {
       lens_duration: boundedMilliseconds(this._numberValue("lens_duration", this.config.lens_duration), 60, 180),
       refocus_step: this._numberValue("refocus_step", Number(this.config.refocus_step ?? 40), { min: 1, max: 100 }),
       video_mode: this._stringValue("video_mode", this.config.video_mode || "rtsp_direct"),
+      video_fit: hikVideoFit(this._stringValue("video_fit", this.config.video_fit || "fit")),
       stream_mode: this._stringValue("stream_mode", this.config.stream_mode || "auto"),
       stream_channel: this._stringValue("stream_channel", this.config.stream_channel ?? this.config.stream_profile ?? "auto"),
       controls_mode: ptzMode === "hidden" ? this.config.controls_mode || "always" : ptzMode,
@@ -10549,6 +11032,9 @@ class HikvisionPTZCardEditor extends HTMLElement {
       show_status_pills: this._checkedValue("show_status_pills", this.config.show_status_pills !== false),
       show_camera_info: this._checkedValue("show_camera_info", this.config.show_camera_info !== false),
       show_stream_info: this._checkedValue("show_stream_info", this.config.show_stream_info !== false),
+      fullscreen_hd: this._checkedValue("fullscreen_hd", this.config.fullscreen_hd === true),
+      show_quality_overlay: this._checkedValue("show_quality_overlay", this.config.show_quality_overlay === true),
+      digital_zoom: this._checkedValue("digital_zoom", this.config.digital_zoom !== false),
       show_stream_mode_info: this._checkedValue("show_stream_mode_info", this.config.show_stream_mode_info !== false),
       show_alarm_dashboard: this._checkedValue("show_alarm_dashboard", this.config.show_alarm_dashboard !== false),
       show_controls: ptzMode !== "hidden",
