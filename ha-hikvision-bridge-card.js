@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b20";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0";
 
 const HIK_VIDEO_FIT = {fit:"contain", fill:"cover", stretch:"fill"};
 
