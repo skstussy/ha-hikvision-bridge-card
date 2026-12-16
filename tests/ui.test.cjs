@@ -31,6 +31,88 @@ function setup(options = {}, environment = {}) {
   return { card, editor, render, attrs, events, calls, states };
 }
 
+test("speaker discovery keeps recorders, platforms and camera revisions separate",()=>{
+  const {card,attrs,states}=setup();
+  attrs.identity_revision="r1";
+  const speaker={entry_id:"A",channel:"1",identity_revision:"r1",bridge_role:"camera_speaker"};
+  const entity=(changes={})=>({state:"idle",attributes:{...speaker,...changes}});
+  Object.assign(states,{
+    "media_player.correct":entity(), "media_player.stale":entity({identity_revision:"old"}),
+    "media_player.other":entity({entry_id:"B"}), "media_player.restored":entity({restored:true}),
+    "media_player.third_party":entity(), "media_player.tv":entity({bridge_role:"tv"})
+  });
+  card._hass.entities={"media_player.third_party":{platform:"other"}};
+  assert.deepEqual([...card._speakerTargets()].map(r=>r.id),["media_player.correct"]);
+  card.config.show_talkback=false;
+  assert.equal(card._speakerTargets().length,0);
+});
+
+test("announcements refuse stale selections and hide service errors",async()=>{
+  const {card,attrs,states}=setup();
+  attrs.identity_revision="r1";
+  states["media_player.gate"]={state:"idle",attributes:{entry_id:"A",channel:"1",identity_revision:"r1",bridge_role:"camera_speaker"}};
+  const d=card._speakerDraft();
+  const ids=new Set([card._speakerTargets()[0].key]);
+  let calls=0;
+  card._hass.callService=async()=>{calls++;throw new Error("sensitive");};
+  await card._sendSpeakerCommand(d,ids,"test");
+  assert.doesNotMatch(d.notice,/sensitive/);
+  assert.equal(d.busy,false);
+  attrs.identity_revision="r2";
+  await card._sendSpeakerCommand(d,ids,"test");
+  assert.match(d.notice,/selection changed/);
+  assert.equal(calls,1);
+});
+
+test("Talk mode is local to the card and resets to YAML when reconfigured",()=>{
+  const {card,calls,events}=setup({talk_mode:"toggle"});
+  assert.equal(card._getTalkMode(),"toggle");
+  card._chooseTalkMode("hold");
+  assert.equal(card._getTalkMode(),"hold");
+  assert.equal(card.config.talk_mode,"toggle");
+  card._talkHoldActive=true;
+  card._chooseTalkMode("toggle");
+  assert.equal(card._getTalkMode(),"hold");
+  card._talkHoldActive=false;
+  card.setConfig({talk_mode:"toggle"});
+  assert.equal(card._getTalkMode(),"toggle");
+  assert.deepEqual([calls,events],[[],[]]);
+});
+
+test("a hold only accepts release from the original pointer and capture surface",()=>{
+  const window=new EventTarget(), surface=new EventTarget();
+  const {card}=setup({}, {window});
+  const pointer=(type,id)=>Object.assign(new Event(type),{pointerId:id});
+  const ended=[];
+  card._handleTalkButtonUp=ev=>{ended.push(ev.type);card._detachTalkReleaseListeners();};
+  card._attachTalkReleaseListeners(surface,{pointerId:5});
+  window.dispatchEvent(pointer("pointerup",3));
+  window.dispatchEvent(pointer("pointercancel",3));
+  surface.dispatchEvent(pointer("lostpointercapture",3));
+  window.dispatchEvent(new Event("mouseup"));
+  window.dispatchEvent(new Event("touchend"));
+  assert.deepEqual(ended,[]);
+  surface.dispatchEvent(pointer("lostpointercapture",5));
+  window.dispatchEvent(pointer("pointerup",5));
+  assert.deepEqual(ended,["lostpointercapture"]);
+  card._attachTalkReleaseListeners(surface,{pointerId:7});
+  window.dispatchEvent(pointer("pointercancel",7));
+  assert.deepEqual(ended,["lostpointercapture","pointercancel"]);
+});
+
+test("legacy touch hold ignores a secondary finger and ends on its own cancellation",()=>{
+  const window=new EventTarget();
+  const {card}=setup({}, {window});
+  const touch=(type,id)=>Object.assign(new Event(type),{changedTouches:[{identifier:id}]});
+  let released=false;
+  card._handleTalkButtonUp=()=>{released=true;card._detachTalkReleaseListeners();};
+  card._attachTalkReleaseListeners(null,touch("touchstart",0));
+  window.dispatchEvent(touch("touchend",2));
+  assert.equal(released,false);
+  window.dispatchEvent(touch("touchcancel",0));
+  assert.equal(released,true);
+});
+
 test("a frozen live stream stops retrying after three attempts and ignores hidden or paused video",()=>{
   let now=1000, callback, retries=0;
   const document={hidden:true};

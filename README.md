@@ -6,7 +6,7 @@
 
 View a single camera or a live grid in Home Assistant. Move a PTZ camera inside the video, find a recording, inspect alarms and select microphones for Audio Sentinel. Use the **full card** for all tools or a **mini card** for a compact live view.
 
-[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b17 notes](RELEASE-1.7.0b17.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
+[Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0b18 notes](RELEASE-1.7.0b18.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
 
 ## Install with HACS
 
@@ -14,7 +14,7 @@ View a single camera or a live grid in Home Assistant. Move a PTZ camera inside 
 2. Search HACS for **HA Hikvision Bridge Card**. If missing, add [this repository](https://github.com/skstussy/ha-hikvision-bridge-card) as a **Dashboard** repository using [Custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/). Download the card.
 3. Hard-refresh the dashboard. Add a manual card and paste a configuration below. Keep recorder URLs and passwords out of the YAML.
 
-**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b17` with bridge `1.2.0b14`.
+**Upgrading?** Update the integration first and restart Home Assistant. Then update the card and hard-refresh each browser. Keep your existing resource and YAML. Check the loaded version in the editor. For prerelease testing, pair card `1.7.0b18` with bridge `1.2.0b15`.
 
 ### Manual installation
 
@@ -120,9 +120,15 @@ Search or combine severity and category filters. Select an event for its details
 
 **Two-way audio.** The full and mini cards show a microphone button on a single live camera when the updated bridge reports a compatible speaker route. Open Home Assistant as an administrator over HTTPS. Hold the microphone, grant permission if prompted and speak when **Mic live** appears. If you let go during the prompt, press again. Release to stop. Switching cameras, losing window focus or reaching 60 seconds also ends talk. Only one camera per recorder can be used for talk at a time.
 
-**Talk in Sentinel.** Select the camera's microphone tile and use **Talk to**. The tile shows **Talk live** during transmission. Sentinel skips speech alerts on that channel during talk and for two seconds afterward, including any nearby speech. Other sounds and other cameras remain enabled. Talking leaves microphone selection and monitoring settings unchanged.
+**Talk in Sentinel.** Select a camera tile and look for **Talk to**. Choose **Hold** to speak while pressing the button, or **Tap** to press **Start talk** once and **End talk** when finished. Wait for **Mic live** before speaking. The choice applies to this card's Talk controls until the card reloads or is reconfigured. To keep your preference, set **Talk button** in the editor or use `talk_mode: toggle` or `talk_mode: hold` in YAML. Changing the mode never starts the microphone.
+
+If Talk stops before connecting, the card keeps the reason visible until you dismiss it or try again. If holding is difficult, select **Tap**. The camera tile shows **Talk live** during transmission. Sentinel skips speech alerts on that channel during talk and for two seconds afterward, including nearby speech. Other sounds and other cameras remain enabled. Talking leaves microphone selection and monitoring settings unchanged.
 
 **Motion after reconnecting.** Under **Alarms → Selected camera**, **Awaiting first report** means Home Assistant is waiting for a fresh motion start or stop. Compare **Last motion** with **Stream connected** to see whether the last detection was on an earlier connection. Your daily count survives a reconnect.
+
+**Camera speakers.** Open **More → Camera speakers** or the shortcut in **Sentinel** on the full card. The button appears when the selected recorder has compatible speaker entities and `show_talkback` is enabled. Set a low announcement level and press **Test** to play a chime through one camera. Select the desired speakers, choose a Home Assistant TTS provider, type a short message and press **Announce**. The chosen provider receives the message. Live Talk interrupts an announcement. Speakers on one recorder play in sequence.
+
+Save up to 12 named groups and 12 messages per recorder and user in this browser. Selecting a saved item only fills the composer. Saved text stays in browser storage, so avoid sensitive content on shared devices. For shared groups and automated playback, see the [speaker setup and examples](https://github.com/skstussy/ha-hikvision-bridge/blob/main/docs/entities.md#camera-speakers).
 
 **More.** Find stream settings, camera and recorder information, storage, audio and diagnostics here. Individual monitoring under **More → Audio** is separate from recorder-wide Sentinel. Neither monitoring mode turns on the browser microphone.
 

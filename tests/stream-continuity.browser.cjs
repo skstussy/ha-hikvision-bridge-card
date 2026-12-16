@@ -788,6 +788,7 @@ async function main() {
       window.messages = [];
       window.sources = [];
       Object.defineProperty(navigator.mediaDevices,"getUserMedia",{value:async()=>{
+        if (window.denyMic) throw new DOMException("private device detail", "NotAllowedError");
         const ctx = new AudioContext();
         const dest = ctx.createMediaStreamDestination();
         const osc = ctx.createOscillator();
@@ -831,6 +832,7 @@ async function main() {
     await voice.evaluate(()=>grant());
     await voice.waitForFunction(()=>sources[1].stream.getTracks()[0].readyState==="ended");
     assert.equal(await voice.evaluate(()=>messages.filter(m=>m.action==="start").length),1);
+    await voice.waitForFunction(()=>c.querySelector("#hc-dismiss-voice")?.innerText.includes("Released before Mic live"));
     await voice.evaluate(()=>{
       window.delayAccess=false;
       c.setConfig({card_mode:"mini",talk_mode:"toggle"});
@@ -874,9 +876,31 @@ async function main() {
       c.hass=h;
     });
     await voice.waitForFunction(()=>c.innerText.includes("Sentinel skips speech"));
+    // The dashboard may replace a focused control on the first connecting render.
+    // Its blur must never be interpreted as leaving the browser.
+    await voice.focus("#hc-mode-hold");
     await voice.hover("#hc-sentinel-talk");
     await voice.mouse.down();
     await voice.waitForFunction(()=>messages.some(m=>m.action==="audio"&&m.entity_id==="camera.demo_camera_2"));
+    const duringTalk = await voice.evaluate(async()=>{
+      const button = c.querySelector("#hc-sentinel-talk");
+      button.dispatchEvent(new PointerEvent("lostpointercapture",{pointerId:901,bubbles:true}));
+      window.dispatchEvent(new PointerEvent("pointercancel",{pointerId:901}));
+      window.dispatchEvent(new KeyboardEvent("keyup",{key:" "}));
+      const original = c.render;
+      const sequences = [];
+      c.render = function(fromHass) {
+        if(fromHass) sequences.push(this._hass.sequence);
+        return original.call(this,fromHass);
+      };
+      for (let i=1;i<=80;i++) c.hass={...h,sequence:i};
+      await new Promise(resolve=>setTimeout(resolve,320));
+      c.render = original;
+      return {sequences,active:c._talkActive,locked:c.querySelector("#hc-mode-toggle").disabled};
+    });
+    assert.ok(duringTalk.active && duringTalk.locked);
+    assert.ok(duringTalk.sequences.length<=2 && duringTalk.sequences.at(-1)===80);
+    console.log("Held Talk survived focus changes and unrelated releases, renders for 80 updates:",duringTalk.sequences.length);
     await voice.evaluate(()=>{h.states["sensor.status_2"].attributes.talkback_channel="2";c.hass=h;});
     await voice.waitForFunction(()=>c.querySelector("#hc-mic-1").innerText.includes("Talk live"));
     assert.match(await voice.locator("#hc-sentinel-talk").innerText(),/Release to stop/i);
@@ -884,7 +908,136 @@ async function main() {
     await voice.waitForFunction(()=>!c._talkRequested&&sources[5].stream.getTracks()[0].readyState==="ended");
     assert.ok(await voice.evaluate(()=>messages.every(m=>m.type==="ha_hikvision_bridge/talk")));
     assert.match(await voice.locator(".hc-sentinel").innerText(),/1 of 1 listening/i);
+    await voice.click("#hc-mode-toggle");
+    await voice.waitForFunction(()=>c.querySelector("#hc-sentinel-talk").innerText.includes("Start talk"));
+    assert.equal(await voice.evaluate(()=>c.config.talk_mode),"hold");
+    assert.equal(await voice.evaluate(()=>sources.length),6);
+    await voice.evaluate(()=>{window.denyMic=true;});
+    await voice.click("#hc-sentinel-talk");
+    await voice.waitForSelector(".hc-talk-error");
+    await voice.evaluate(()=>{c.render();c.hass=h;});
+    assert.match(await voice.innerText(".hc-talk-error"),/permission denied/i);
+    assert.doesNotMatch(await voice.innerText("body"),/private device detail/);
+    await voice.click("#hc-talk-dismiss");
+    await voice.waitForSelector(".hc-talk-error",{state:"detached"});
+    await voice.evaluate(()=>{window.denyMic=false;});
+    await voice.click("#hc-sentinel-talk");
+    await voice.waitForFunction(()=>c._talkActive && c.querySelector("#hc-sentinel-talk").innerText.includes("End talk"));
+    await voice.click("#hc-sentinel-talk");
+    await voice.waitForFunction(()=>!c._voice && sources.at(-1).stream.getTracks()[0].readyState==="ended");
+    await voice.click("#hc-mode-hold");
+    await voice.waitForFunction(()=>c.querySelector("#hc-sentinel-talk").innerText.includes("Hold to talk"));
+    await voice.focus("#hc-sentinel-talk");
+    await voice.keyboard.down("Space");
+    await voice.waitForFunction(()=>c._talkActive);
+    await voice.evaluate(()=>window.dispatchEvent(new KeyboardEvent("keyup",{key:"Enter"})));
+    assert.ok(await voice.evaluate(()=>c._talkActive));
+    await voice.keyboard.up("Space");
+    await voice.waitForFunction(()=>!c._voice && sources.at(-1).stream.getTracks()[0].readyState==="ended");
+    await voice.hover("#hc-sentinel-talk");
+    await voice.mouse.down();
+    await voice.waitForFunction(()=>c._talkActive);
+    const revoked=await voice.evaluate(()=>{
+      c.hass=h;
+      c.hass={...h,user:{is_admin:false}};
+      return [!!c._voice,sources.at(-1).stream.getTracks()[0].readyState];
+    });
+    assert.deepEqual(revoked,[false,"ended"]);
+    await voice.mouse.up();
+    await voice.evaluate(()=>{c.hass=h;});
+    await voice.waitForSelector("#hc-sentinel-talk");
+    await voice.evaluate(()=>{
+      window.savedWS=h.callWS;
+      h.callWS=async()=>{throw {code:"unavailable",message:"private recorder detail"};};
+      c.hass=h;
+    });
+    await voice.hover("#hc-sentinel-talk");
+    await voice.mouse.down();
+    await voice.waitForFunction(()=>c.querySelector(".hc-talk-error")?.innerText.includes("camera speaker"));
+    await voice.mouse.up();
+    await voice.evaluate(()=>{h.callWS=savedWS;c.hass=h;c.render();});
+    assert.match(await voice.innerText(".hc-talk-error"),/camera speaker/);
+    assert.doesNotMatch(await voice.innerText("body"),/private recorder detail/);
+    assert.equal(await voice.evaluate(()=>sources.at(-1).stream.getTracks()[0].readyState),"ended");
+    await voice.hover("#hc-sentinel-talk");
+    await voice.mouse.down();
+    await voice.waitForFunction(()=>c._talkActive && !c.querySelector(".hc-talk-error"));
+    await voice.evaluate(()=>window.dispatchEvent(new Event("blur")));
+    await voice.waitForFunction(()=>!c._voice && sources.at(-1).stream.getTracks()[0].readyState==="ended");
+    await voice.mouse.up();
+    assert.equal(await voice.evaluate(()=>h.states["sensor.status_2"].attributes.sentinel_enabled),true);
+    console.log("Recorder rejection released the microphone, retry cleared the message and window blur stopped Hold");
+    for (const width of [320,760]) {
+      await voice.setViewportSize({width,height:680});
+      assert.ok(await voice.evaluate(()=>{
+        const box = c.querySelector(".hc-intercom").getBoundingClientRect();
+        return [...c.querySelectorAll(".hc-intercom button")].every(button=>{
+          const b=button.getBoundingClientRect();
+          return b.left>=box.left && b.right<=Math.min(innerWidth,box.right) && b.height>=44;
+        });
+      }),"Talk controls fit at "+width);
+    }
+    console.log("Sentinel mode switch, permission feedback, tap, keyboard release, immediate revocation and narrow layout passed");
     await voice.evaluate(async()=>{for (const s of sources) await s.ctx.close();});
+    await voice.evaluate(()=>{
+      window.actions=[];
+      h.callService=async (...args)=>actions.push(args);
+      for(const n of [1,2]) {
+        const a=h.states["camera.demo_camera_"+n].attributes;
+        h.states["media_player.speaker_"+n]={state:"idle",attributes:{bridge_role:"camera_speaker",
+          entry_id:"demo",channel:String(n),speaker_key:"serial"+n,identity_revision:a.identity_revision,volume_level:0.5}};
+      }
+      h.states["tts.demo"]={state:"unknown",attributes:{friendly_name:"Demo voice"}};
+      c.hass=h;
+    });
+    await voice.click("#hc-more");
+    await voice.click("#hc-sp-open");
+    assert.equal(await voice.locator(".hc-output").count(),2);
+    await voice.click("#hc-sp-all");
+    await voice.fill("#hc-sp-name","Outside");
+    await voice.click("#hc-sp-save-group");
+    await voice.click("#hc-sp-none");
+    await voice.click("#hc-sp-use-group-0");
+    await voice.fill("#hc-sp-message","Welcome <home>");
+    await voice.click("#hc-sp-save");
+    await voice.fill("#hc-sp-message","");
+    await voice.click("#hc-sp-use-message-0");
+    assert.equal(await voice.inputValue("#hc-sp-message"),"Welcome <home>");
+    assert.equal(await voice.evaluate(()=>actions.length),0);
+    await voice.click("#hc-sp-speak");
+    await voice.click("#hc-sp-test-1");
+    await voice.focus("#hc-sp-volume-0");
+    await voice.keyboard.press("ArrowRight");
+    await voice.click("#hc-sp-stop");
+    assert.deepEqual(await voice.evaluate(()=>actions),[
+      ["tts","speak",{entity_id:"tts.demo",media_player_entity_id:["media_player.speaker_1","media_player.speaker_2"],
+        message:"Welcome <home>",cache:false}],
+      ["media_player","play_media",{entity_id:["media_player.speaker_2"],media_content_id:"hikvision://speaker-test",media_content_type:"music"}],
+      ["media_player","volume_set",{entity_id:["media_player.speaker_1"],volume_level:0.51}],
+      ["media_player","media_stop",{entity_id:["media_player.speaker_1","media_player.speaker_2"]}]
+    ]);
+    await voice.evaluate(()=>{
+      c._announcements=null;
+      c.render();
+    });
+    await voice.click("#hc-sp-use-group-0");
+    await voice.click("#hc-sp-use-message-0");
+    assert.equal(await voice.inputValue("#hc-sp-message"),"Welcome <home>");
+    await voice.evaluate(()=>{
+      h.states["media_player.speaker_1"].attributes.speaker_key="replacement";
+      c.render();
+    });
+    await voice.click("#hc-sp-use-group-0");
+    await voice.waitForFunction(()=>c.querySelector(".hc-speakers").innerText.includes("Group unavailable"));
+    assert.ok(await voice.isDisabled("#hc-sp-speak"));
+    for (const width of [320,760,1280]) {
+      await voice.setViewportSize({width,height:720});
+      assert.ok(await voice.evaluate(()=>{
+        const panel=c.querySelector(".hc-speakers");
+        return panel.scrollWidth<=panel.clientWidth+1;
+      }),"Speaker panel overflow at "+width);
+    }
+    console.log("Speaker groups, TTS, test chime, volume, stop, saved messages and replacement checks passed");
     console.log("Detached live player, simulated talk, late permission, mini toggle, blur, disconnect, camera switch and burst updates passed");
     assert.deepEqual(errors,[]);
   } finally {

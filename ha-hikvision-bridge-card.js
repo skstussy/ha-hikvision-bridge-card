@@ -1,4 +1,4 @@
-const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b17";
+const HIKVISION_BRIDGE_CARD_FRONTEND_VERSION = "1.7.0b18";
 
 function boundedMilliseconds(value, minimum, fallback) {
   const ms = Number(value ?? fallback);
@@ -137,6 +137,7 @@ _pushDebugEntry(entry) {
 
   setConfig(config) {
     if (this._voice) this._endVoice(this._voice);
+    this._talkModeOverride = null;
     this._renderedView = null;
     this._activity = this._dayStrip = this._diagnosis = null;
     this._savedEvents = this._connectedCameras = this._connectionLog = null;
@@ -287,10 +288,14 @@ _pushDebugEntry(entry) {
     // render synchronously and always see the most recent hass object.
     const id = this._selectedEntity;
     const audio = hass?.states?.[this._audioStatusEntity];
-    const metering = this._videoAccessoryPanel === "audio_console" ||
+    // Stop the microphone immediately even if a UI update is queued or a
+    // different control is held. Never throttle the connection or audio data.
+    const tx = this._voice;
+    if (tx && !this._currentVoiceTarget(tx)) this._endVoice(tx, "Talk stopped · camera or connection changed");
+    const metering = this._voice || this._videoAccessoryPanel === "audio_console" || this._videoAccessoryPanel === "speakers" ||
       (!this._videoAccessoryPanel && (audio?.attributes?.sentinel_enabled || audio?.state === "running"));
     if (metering && this.isConnected && this._renderedView && previous?.connection === hass?.connection &&
-        !this._talkRequested && !this._talkActive &&
+        previous?.user?.is_admin === hass?.user?.is_admin &&
         (!id || previous?.states?.[id] === hass?.states?.[id])) {
       const remaining = 180 - (performance.now() - (this._audioRefreshAt ?? -Infinity));
       if (remaining > 0 && this._audioRefresh == null) {
@@ -315,8 +320,8 @@ _pushDebugEntry(entry) {
     this._guardAudioPress ??= event => {
       // Talk captures its pointer on the persistent video container. Allow
       // the connecting and live indicators to update throughout a long hold.
-      if (event.target.closest?.("#hc-sentinel-talk")) return;
-      if (!event.target.closest?.(".hik-audio-console-overlay, #hik-speaker-toggle-overlay, #hik-volume-overlay")) return;
+      if (event.target.closest?.("#hc-sentinel-talk") && this._getTalkMode() === "hold") return;
+      if (!event.target.closest?.(".hik-audio-console-overlay, #hik-speaker-toggle-overlay, #hik-volume-overlay, .hc-speakers")) return;
       this._releaseAudioPress?.();
       const release = end => {
         if (end?.pointerId != null && end.pointerId !== event.pointerId) return;
@@ -2390,55 +2395,52 @@ _toggleDebugFilter(kind, value) {
       try { this._talkReleaseCleanup(); } catch (err) {}
     }
     this._talkReleaseCleanup = null;
-    this._talkPointerId = null;
     this._talkHoldActive = false;
   }
 
-  _attachTalkReleaseListeners(button, pointerId = null) {
+  _attachTalkReleaseListeners(surface, start) {
     this._detachTalkReleaseListeners();
-    this._talkPointerId = pointerId;
-
+    const pointerId = start?.pointerId;
+    const key = start?.key;
+    const touch = start?.changedTouches?.[0]?.identifier;
+    const events = [];
+    const options = {capture:true};
+    const listen = (target, type, fn) => {
+      if (!target?.addEventListener) return;
+      target.addEventListener(type, fn, options);
+      events.push([target, type, fn]);
+    };
+    // Only the gesture that started this hold can release it. In particular,
+    // Chrome can emit compatibility mouse events after a touch or pen input.
     const finish = (ev) => {
-      if (ev?.type?.startsWith?.("pointer") && this._talkPointerId != null) {
-        if (ev.pointerId != null && ev.pointerId !== this._talkPointerId) return;
-      }
+      if (pointerId != null && ev.pointerId !== pointerId) return;
+      if (key && ev.key !== key) return;
+      if (touch != null && !Array.from(ev.changedTouches || []).some(t => t.identifier === touch)) return;
+      if (ev.type === "lostpointercapture" && ev.target !== surface) return;
       this._handleTalkButtonUp(ev);
     };
-
-    const blurFinish = () => this._handleTalkButtonUp();
-    const keyFinish = ev => { if ([" ", "Enter"].includes(ev.key)) finish(ev); };
-    const visibilityFinish = () => {
-      if (document.visibilityState === "hidden") this._handleTalkButtonUp();
-    };
-    const opts = { capture: true };
-
-    window.addEventListener("pointerup", finish, opts);
-    window.addEventListener("pointercancel", finish, opts);
-    window.addEventListener("keyup", keyFinish, opts);
-    button?.addEventListener?.("lostpointercapture", finish, opts);
-    window.addEventListener("mouseup", finish, opts);
-    window.addEventListener("touchend", finish, opts);
-    window.addEventListener("touchcancel", finish, opts);
-    window.addEventListener("blur", blurFinish, opts);
-    document.addEventListener("visibilitychange", visibilityFinish, opts);
-
-    if (button?.setPointerCapture && pointerId != null) {
-      try { button.setPointerCapture(pointerId); } catch (err) {}
+    // The voice session owns window blur and visibility. Capturing blur here
+    // would also end a hold whenever a focused dashboard control is replaced.
+    if (key) {
+      listen(window, "keyup", finish);
+    } else if (pointerId != null) {
+      listen(window, "pointerup", finish);
+      listen(window, "pointercancel", finish);
+      listen(surface, "lostpointercapture", finish);
+      try { surface?.setPointerCapture?.(pointerId); } catch { /* window listeners still apply */ }
+    } else if (touch != null) {
+      listen(window, "touchend", finish);
+      listen(window, "touchcancel", finish);
+    } else {
+      listen(window, "mouseup", finish);
+      listen(start?.currentTarget, "mouseleave", finish);
     }
 
     this._talkReleaseCleanup = () => {
-      if (button?.releasePointerCapture && pointerId != null) {
-        try { button.releasePointerCapture(pointerId); } catch (err) {}
+      for (const [target, type, fn] of events) target.removeEventListener(type, fn, options);
+      if (pointerId != null) {
+        try { surface?.releasePointerCapture?.(pointerId); } catch { /* already released */ }
       }
-      window.removeEventListener("pointerup", finish, opts);
-      window.removeEventListener("pointercancel", finish, opts);
-      window.removeEventListener("keyup", keyFinish, opts);
-      button?.removeEventListener?.("lostpointercapture", finish, opts);
-      window.removeEventListener("mouseup", finish, opts);
-      window.removeEventListener("touchend", finish, opts);
-      window.removeEventListener("touchcancel", finish, opts);
-      window.removeEventListener("blur", blurFinish, opts);
-      document.removeEventListener("visibilitychange", visibilityFinish, opts);
     };
   }
 
@@ -4994,7 +4996,25 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
   }
 
   _getTalkMode() {
+    if (this._talkModeOverride) return this._talkModeOverride;
     return String(this.config.talk_mode || "hold").toLowerCase() === "toggle" ? "toggle" : "hold";
+  }
+
+  _currentVoiceTarget(tx) {
+    const h = this._hass;
+    const state = h?.states?.[tx.id];
+    const a = state?.attributes;
+    return h?.user?.is_admin && h.callWS && h.connection === tx.connection &&
+      h.connection?.connected !== false && this._selectedKey === tx.key &&
+      this._cameraAvailable(state) && !a.playback_active && a.talkback_supported === true &&
+      a.identity_revision === tx.revision && a.talkback_codec === tx.codec;
+  }
+
+  _chooseTalkMode(mode) {
+    if (this._talkRequested || this._talkHoldActive || !["hold","toggle"].includes(mode) ||
+        mode === this._getTalkMode()) return;
+    this._talkModeOverride = mode;
+    this._queueRender();
   }
 
   _clampMeter(value, multiplier = 1) {
@@ -5333,7 +5353,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
   _endVoice(tx, reason = "") {
     if (tx !== this._voice) return;
     this._stopTalkbackDirect();
-    this._voiceError = reason ? {key:this._selectedKey, reason} : null;
+    if (reason) this._voiceError = {key:tx.key, reason};
     if (!this.isConnected) return;
     this._syncAudioGraphState(this._audioGraphElement || this._findNestedMediaElement(this.querySelector("#hikvision-video-host")));
     this._queueRender();
@@ -5357,11 +5377,13 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
     this._talkRequested = true;
     this._clearMiniCameraCycleTimer();
     const stop = reason => this._endVoice(tx,reason);
-    tx.blur = () => stop();
-    tx.visibility = () => { if (document.hidden) stop(); };
+    // Listen on the window itself, never capture blur from child controls.
+    tx.blur = () => stop("Talk stopped · window lost focus");
+    tx.visibility = () => { if (document.hidden) stop("Talk stopped · tab hidden"); };
     window.addEventListener("blur",tx.blur);
     document.addEventListener("visibilitychange",tx.visibility);
     tx.timeout = window.setTimeout(() => stop("Talk ended after 60 seconds"),60000);
+    let stage = "microphone";
     try {
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
         stop("Talk needs HTTPS and browser microphone support");
@@ -5380,7 +5402,8 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
         return;
       }
       this._talkStream = stream;
-      stream.getAudioTracks()[0].onended = tx.blur;
+      stream.getAudioTracks()[0].onended = () => stop("Microphone disconnected · check your input device");
+      stage = "processor";
       const module = URL.createObjectURL(new Blob([`
         class VoiceBlocks extends AudioWorkletProcessor {
           constructor() { super(); this.block = new Float32Array(1024); this.offset = 0; }
@@ -5403,10 +5426,12 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
       if (tx !== this._voice) return;
       await tx.context.resume();
       if (tx !== this._voice) return;
+      stage = "recorder";
       const reply = await tx.send("start");
       if (tx !== this._voice) { await tx.send("stop"); return; }
       tx.opened = true;
-      if (reply.codec !== tx.codec) throw new Error("Codec changed");
+      if (reply.codec !== tx.codec) return stop("Talk stopped · camera audio format changed");
+      stage = "processor";
       tx.source = tx.context.createMediaStreamSource(stream);
       tx.node = new AudioWorkletNode(tx.context,"hik-voice",{channelCount:1,channelCountMode:"explicit"});
       tx.node.onprocessorerror = () => stop("Microphone processing failed");
@@ -5424,7 +5449,18 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
       this._talkActive = true;
       this._queueRender();
     } catch (err) {
-      stop(err?.name === "NotAllowedError" ? "Microphone permission denied" : "Talk unavailable · check microphone and recorder");
+      // Browser and recorder exception text may contain private device data.
+      if (stage === "recorder") {
+        stop(err?.code === "not_found" ? "Camera changed · select the camera again" :
+          err?.code === "unauthorized" ? "Talk requires administrator access" :
+          "Cannot open the camera speaker · check the recorder and other Talk sessions");
+      } else if (stage === "processor") {
+        stop("Microphone processing failed · check browser audio support");
+      } else {
+        stop(err?.name === "NotAllowedError" ? "Microphone permission denied · check site permissions" :
+          err?.name === "NotFoundError" ? "No microphone found · connect an input device" :
+          "Cannot open the microphone · check your input device and other apps");
+      }
     }
   }
 
@@ -5435,7 +5471,7 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
     if (ev?.button != null && ev.button !== 0) return;
     if (this._talkHoldActive) return;
     // Capture on the stable video container. Sensor updates can replace its buttons.
-    this._attachTalkReleaseListeners(this.querySelector(".hik-video-block"), ev?.pointerId ?? null);
+    this._attachTalkReleaseListeners(this.querySelector(".hik-video-block"), ev);
     this._talkHoldActive = true;
     this._setTalkActive(true).catch(() => {});
   }
@@ -5445,6 +5481,14 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
     ev?.stopPropagation?.();
     if (this._getTalkMode() === "toggle") return;
     if (!this._talkHoldActive && !this._talkRequested && !this._talkActive) return;
+    if (this._voice && (!this._talkActive || ev?.type === "pointercancel" ||
+        ev?.type === "touchcancel" || ev?.type === "lostpointercapture")) {
+      this._endVoice(this._voice, ev?.type === "pointerup" || ev?.type === "keyup" ||
+        ev?.type === "mouseup" || ev?.type === "touchend"
+          ? "Released before Mic live · hold longer or use Tap"
+          : "Talk interrupted · try Tap if you cannot keep holding");
+      return;
+    }
     this._detachTalkReleaseListeners();
     this._setTalkActive(false).catch(() => {});
   }
@@ -5452,7 +5496,6 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
   _bindHoldTalkButton(button) {
     if (!button) return;
     const down = (ev) => this._handleTalkButtonDown(ev);
-    const up = (ev) => this._handleTalkButtonUp(ev);
     const suppress = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -5460,16 +5503,9 @@ renderAlarmOverlay(globalRefs, dvr = {}, refs = {}, storageSummary = {}, canPlay
 
     if (window.PointerEvent) {
       button.onpointerdown = down;
-      button.onpointerup = up;
-      button.onpointercancel = up;
-      button.onlostpointercapture = up;
     } else {
       button.onmousedown = down;
-      button.onmouseup = up;
-      button.onmouseleave = up;
       button.ontouchstart = down;
-      button.ontouchend = up;
-      button.ontouchcancel = up;
     }
     button.onclick = suppress;
     button.onkeydown = ev => {
@@ -6157,10 +6193,11 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
   const busy = sentinel.streamStatus === "stopping" || (this._audioAction?.pending && this._audioAction.key === this._selectedKey);
   const cameraName = this.escapeHtml(this.selectedCamera?.name || "this camera");
   const canTalk = !playbackActive && this._supportsTalkback();
-  const talkLabel = this._getTalkMode() === "toggle"
+  const mode = this._getTalkMode();
+  const talkLabel = mode === "toggle"
     ? (this._talkRequested ? "End talk" : "Start talk") : (this._talkRequested ? "Release to stop" : "Hold to talk");
-  const talkStatus = this._talkRequested ? (this._talkActive ? "Mic live" : "Connecting microphone…") :
-    this._voiceError?.key === this._selectedKey ? this._voiceError.reason : "";
+  const talkError = this._voiceError && this._voiceError.key === this._selectedKey ? this._voiceError.reason : "";
+  const talkStatus = this._talkRequested ? (this._talkActive ? "Mic live" : "Connecting microphone…") : "Mic off";
   const profile = !streamActive && this._audioProfile?.key === this._selectedKey ?
     this._audioProfile.value : sentinel.streamProfile;
   const commandError = this._audioAction?.key === this._selectedKey && this._audioAction.error;
@@ -6184,15 +6221,28 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
         </div>
         <div class="hik-storage-terminal-body hik-audio-terminal-body">
           ${showMonitor ? this._renderRecorderAudio(recorderAudio) : ""}
-          ${canTalk ? `<div class="hc-row hc-session" aria-label="Two-way audio">
-            <div><strong>Talk to ${cameraName}</strong>
-              <div class="hc-secondary">${managed
-                ? "Sentinel skips speech alerts here while you talk and for two seconds after. Other sounds stay enabled."
-                : "Talking leaves your monitoring settings unchanged."}</div>
-              <span role="status" class="hc-warn">${this.escapeHtml(talkStatus)}</span></div>
-            <button type="button" class="hc-action ${this._talkRequested ? "hc-stop-session" : ""}" id="hc-sentinel-talk"
-              aria-pressed="${!!this._talkRequested}"><ha-icon icon="mdi:microphone"></ha-icon>${talkLabel}</button>
-          </div>` : ""}
+          ${this._speakerTargets().length ? this._uiButton("hc-sp-open","bullhorn-outline","Camera speakers") : ""}
+          ${canTalk ? `<section class="hc-session hc-intercom" aria-label="Two-way audio">
+            <div class="hc-row">
+              <div class="hc-pair"><strong>Talk to ${cameraName}</strong>
+                <span role="status" class="hc-state ${this._talkActive ? "hc-good" : "hc-secondary"}">${talkStatus}</span>
+              </div>
+              <div class="hc-talk-mode" role="group" aria-label="Talk mode for this card">
+                ${["hold","toggle"].map(value => `<button type="button" class="hc-action" id="hc-mode-${value}"
+                  aria-pressed="${mode === value}" ${this._talkRequested ? "disabled" : ""}>${value === "hold" ? "Hold" : "Tap"}</button>`).join("")}
+              </div>
+            </div>
+            <div class="hc-row">
+              <div class="hc-secondary">${mode === "toggle" ? "Tap once to start and again to stop." : "Hold until Mic live appears. Release to stop."}
+                ${managed ? "Sentinel skips speech alerts here while you talk and for two seconds after. Other sounds stay enabled."
+                  : "Talking leaves your monitoring settings unchanged."}</div>
+              <button type="button" class="hc-action ${this._talkRequested ? "hc-stop-session" : "hc-primary"}" id="hc-sentinel-talk"
+                aria-pressed="${!!this._talkRequested}"><ha-icon icon="mdi:${this._talkRequested && mode === "toggle" ? "stop-circle-outline" : "microphone"}"></ha-icon><span>${talkLabel}</span></button>
+            </div>
+          </section>` : ""}
+          ${talkError ? `<div class="hc-row hc-warning hc-talk-error">
+            <span role="alert">${this.escapeHtml(talkError)}</span>
+            <button class="hc-action" type="button" id="hc-talk-dismiss">Dismiss</button></div>` : ""}
           ${showMonitor ? `<div class="hc-row hc-session">
             <div><strong>${cameraName} · ${managed ? "Audio Sentinel" : "Individual monitoring"}</strong>
             <div class="hc-secondary">${managed ? "Use Choose cameras to change which microphones Sentinel listens to." :
@@ -7648,11 +7698,206 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     });
   }
 
+  _speakerTargets() {
+    if (!this._renderPass) return this._withStateIndex(()=>this._speakerTargets());
+    const entry = this.selectedCamera?.entry_id;
+    if (!entry || this.config.show_talkback === false) return [];
+    const cams = new Map(this.cameras.filter(cam => cam.entry_id === entry)
+      .map(cam => [String(cam.channel), cam]));
+    const rows = [];
+    for (const [id,state] of this._renderPass.speakers) {
+      if (!id.startsWith("media_player.")) continue;
+      const a = state.attributes || {}, camera = cams.get(String(a.channel));
+      const platform = this._hass.entities?.[id]?.platform;
+      if (a.bridge_role !== "camera_speaker" || a.entry_id !== entry || !camera ||
+          !a.identity_revision || a.identity_revision !== camera.identity_revision ||
+          (platform && platform !== "ha_hikvision_bridge") || a.restored ||
+          ["unavailable","unknown"].includes(state.state)) continue;
+      rows.push({id, name:camera.name, channel:camera.channel, state:state.state, a,
+        groupKey:JSON.stringify([id,entry,camera.channel,a.speaker_key||a.identity_revision]),
+        key:JSON.stringify([id,entry,camera.channel,a.identity_revision])});
+    }
+    return rows.sort((a,b)=>Number(a.channel)-Number(b.channel));
+  }
+
+  _speakerDraft() {
+    const key = "hikvision.speakers." + JSON.stringify([this._hass.user?.id, this.selectedCamera?.entry_id]);
+    if (this._announcements?.key === key) return this._announcements;
+    const d = this._announcements = {key, selected:new Set(), message:"", groupName:"", voice:"",
+      groups:[], messages:[], busy:false, notice:""};
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(key));
+      d.messages = (saved?.messages || []).filter(v=>typeof v === "string" && v.length<=300).slice(0,12);
+      d.groups = (saved?.groups || []).filter(g=>typeof g?.name === "string" && Array.isArray(g.targets)).slice(0,12);
+    } catch { /* Storage is optional. */ }
+    return d;
+  }
+
+  _saveSpeakers(d) {
+    try {
+      window.localStorage.setItem(d.key, JSON.stringify({messages:d.messages,groups:d.groups}));
+      d.notice = "Saved on this browser";
+    } catch { d.notice = "Browser storage unavailable · changes last only for this session"; }
+    this._queueRender();
+  }
+
+  _speakerVoices() {
+    return (this._renderPass?.voices ?? Object.entries(this._hass.states)).filter(([id,state]) => id.startsWith("tts.") &&
+      state.state !== "unavailable" && !state.attributes?.restored);
+  }
+
+  _renderSpeakers() {
+    const rows = this._speakerTargets(), voices = this._speakerVoices(), d = this._speakerDraft();
+    const esc = v=>this.escapeHtml(v);
+    const button = (id,icon,label,options)=>this._uiButton("hc-sp-"+id,icon,label,options);
+    const count = rows.filter(row=>d.selected.has(row.key)).length;
+    if (!d.voice && voices.length === 1) d.voice = voices[0][0];
+    return `<section class="hc-sheet hc-speakers" aria-label="Camera speakers">
+      <div class="hc-row"><div class="hc-pair"><ha-icon icon="mdi:bullhorn-outline"></ha-icon>
+        <strong>Camera speakers</strong><span class="hc-secondary">${count} of ${rows.length} selected</span></div>
+        ${button("back","chevron-left","Back")}</div>
+      ${!rows.length ? '<div class="hc-warning">No compatible camera speakers are available on this recorder.</div>' : `
+      <div class="hc-secondary">Select speakers for an announcement. Test plays a short chime on one camera.</div>
+      <div class="hc-speaker-list">${rows.map((r,i)=>{
+        const level = Math.round(100 * (r.a.volume_level ?? 0.5));
+        const status = r.a.talk_active ? "Live Talk" : r.state === "playing" ? "Playing" :
+          r.state === "buffering" ? "Preparing" : "Ready";
+        const queued = Number(r.a.queued) || 0;
+        return `<div class="hc-output">
+          <button class="hc-action" type="button" id="hc-sp-select-${i}" aria-pressed="${d.selected.has(r.key)}">
+            <ha-icon icon="mdi:${d.selected.has(r.key)?"checkbox-marked-circle":"speaker"}"></ha-icon>
+            <span>${esc(r.name)}</span></button>
+          <div class="hc-row"><span class="hc-secondary">${status}${queued ? " · "+queued+" queued":""}</span>
+            <output for="hc-sp-volume-${i}">${level}%</output></div>
+          <input type="range" id="hc-sp-volume-${i}" min="0" max="100" value="${level}" aria-label="${esc(r.name)} announcement volume">
+          <div class="hc-row">${button("test-"+i,"music-note","Test",{disabled:d.busy || r.a.talk_active || r.state !== "idle" || queued>0})}
+            ${button("stop-"+i,"stop","Stop",{disabled:r.state==="idle" && !queued})}</div>
+          ${r.a.announcement_error ? `<span role="alert" class="hc-warning">${esc(r.a.announcement_error)}</span>` : ""}
+        </div>`;
+      }).join("")}</div>
+      <div class="hc-row"><div class="hc-pair">${button("all","select-all","Select all")}
+        ${button("none","select-off","Clear")}</div>
+        ${button("stop","stop-circle-outline","Stop selected",{disabled:!count})}</div>
+      <div class="hc-pair hc-speaker-save"><input type="text" id="hc-sp-name" maxlength="36" placeholder="Group name" aria-label="Group name">
+        ${button("save-group","account-multiple-plus-outline","Save group",{disabled:!count})}</div>
+      ${this._speakerSaved(d.groups,"group")}
+      <div class="hc-row"><strong>Announcement</strong><span class="hc-secondary">One speaker at a time · Live Talk takes priority</span></div>
+      <label>Text-to-speech engine<select id="hc-sp-voice">
+        <option value="">${voices.length ? "Choose a voice" : "Set up a text-to-speech provider in Home Assistant"}</option>
+        ${voices.map(([id,s])=>`<option value="${esc(id)}" ${d.voice===id?"selected":""}>${esc(s.attributes?.friendly_name||id)}</option>`).join("")}
+      </select></label>
+      <textarea rows="3" maxlength="300" id="hc-sp-message" placeholder="Type a short message…" aria-label="Announcement"></textarea>
+      <div class="hc-row">${button("save","bookmark-outline","Save message")}
+        ${button("speak","bullhorn-outline","Announce to "+count,{style:"hc-primary",disabled:!count || d.busy || !voices.some(([id])=>id===d.voice)})}</div>
+      <div class="hc-secondary">Saved messages and groups stay in this browser. Selecting one never plays audio.</div>
+      ${this._speakerSaved(d.messages,"message")}`}
+      <div role="status">${esc(d.notice)}</div>
+    </section>`;
+  }
+
+  _speakerSaved(items, type) {
+    return items.map((item,i)=>`<div class="hc-pair hc-sp-saved">
+      <button class="hc-action" id="hc-sp-use-${type}-${i}" type="button"><ha-icon icon="mdi:${type==="group"?"speaker-multiple":"message-text-outline"}"></ha-icon>
+        ${this.escapeHtml(type==="group"?item.name:item)}</button>
+      <button class="hc-action" id="hc-sp-remove-${type}-${i}" type="button" aria-label="Remove saved ${type} ${i+1}"><ha-icon icon="mdi:close"></ha-icon></button>
+    </div>`).join("");
+  }
+
+  async _sendSpeakerCommand(d, keys, action, volume) {
+    const rows = this._speakerTargets().filter(row=>keys.has(row.key));
+    const ids = rows.map(row=>row.id);
+    const notify = text=>{d.notice=text; this._queueRender();};
+    if (d !== this._speakerDraft() || !ids.length || ids.length !== keys.size)
+      return notify("Speaker selection changed. Select the cameras again.");
+    if (action === "speak" && (!d.message.trim() || !this._speakerVoices().some(([id])=>id===d.voice)))
+      return notify("Choose a voice and enter a message.");
+    const plays = action==="speak" || action==="test";
+    if (plays && d.busy) return;
+    if (plays) d.busy = true;
+    notify(plays ? "Sending…" : "Updating…");
+    try {
+      if (action === "speak") {
+        await this._hass.callService("tts","speak",{entity_id:d.voice,media_player_entity_id:ids,message:d.message.trim(),cache:false});
+      } else if (action === "test") {
+        await this._hass.callService("media_player","play_media",{entity_id:ids,media_content_id:"hikvision://speaker-test",media_content_type:"music"});
+      } else if (action === "volume") {
+        await this._hass.callService("media_player","volume_set",{entity_id:ids,volume_level:volume});
+      } else if (action === "stop") {
+        await this._hass.callService("media_player","media_stop",{entity_id:ids});
+      }
+      notify(plays ? "Sent to "+rows.map(r=>r.name).join(", ") : action==="stop" ? "Stop requested" : "Announcement volume updated");
+    } catch { notify("Command failed. Check speaker availability and Home Assistant permissions."); }
+    finally { if (plays) d.busy = false; }
+  }
+
+  _bindSpeakers() {
+    const find = id=>this.querySelector("#hc-sp-"+id);
+    const click = (id,fn)=>find(id)?.addEventListener("click",fn);
+    click("open",()=>this._toggleVideoAccessoryPanel("speakers"));
+    if (!find("back")) return;
+    const d = this._speakerDraft(), rows = this._speakerTargets();
+    const update = (text="")=>{d.notice=text;this._queueRender();};
+    click("back",()=>this._toggleVideoAccessoryPanel("more"));
+    rows.forEach((row,i)=>{
+      const key = row.key;
+      click("select-"+i,()=>{if(!d.selected.delete(key)) d.selected.add(key);update();});
+      click("test-"+i,()=>this._sendSpeakerCommand(d,new Set([key]),"test"));
+      click("stop-"+i,()=>this._sendSpeakerCommand(d,new Set([key]),"stop"));
+      const level = find("volume-"+i);
+      level.oninput = ()=>{this.querySelector('output[for="'+level.id+'"]').textContent=level.value+"%";};
+      level.onchange = ()=>this._sendSpeakerCommand(d,new Set([key]),"volume",Number(level.value)/100);
+    });
+    if (!rows.length) return;
+    click("all",()=>{d.selected=new Set(rows.map(r=>r.key));update();});
+    click("none",()=>{d.selected.clear();update();});
+    for(const [id,field] of [["name","groupName"],["message","message"]]){
+      const input=find(id);
+      input.value=d[field];
+      input.oninput=()=>{d[field]=input.value;};
+    }
+    find("voice").onchange=e=>{d.voice=e.target.value;update();};
+    click("speak",()=>this._sendSpeakerCommand(d,d.selected,"speak"));
+    click("stop",()=>this._sendSpeakerCommand(d,d.selected,"stop"));
+    click("save",()=>{
+      const text=d.message.trim();
+      if(!text) return update("Enter a message to save.");
+      if(!d.messages.includes(text) && d.messages.length>=12) return update("Remove a saved message first.");
+      d.messages=[text,...d.messages.filter(v=>v!==text)];
+      this._saveSpeakers(d);
+    });
+    click("save-group",()=>{
+      const name=d.groupName.trim();
+      if(!name || !d.selected.size) return update("Enter a group name and select speakers.");
+      if(d.groups.some(g=>g.name===name)) return update("Choose a different group name.");
+      if(d.groups.length>=12) return update("Remove a group first.");
+      const targets=rows.filter(r=>d.selected.has(r.key)).map(r=>r.groupKey);
+      if(targets.length!==d.selected.size) return update("Speaker selection changed. Select the cameras again.");
+      d.groups.push({name,targets});
+      find("name").value=d.groupName="";
+      this._saveSpeakers(d);
+    });
+    for(const [type,list] of [["group",d.groups],["message",d.messages]]) list.forEach((item,i)=>{
+      click("use-"+type+"-"+i,()=>{
+        if(type==="group"){
+          const targets=item.targets.map(key=>rows.find(r=>r.groupKey===key));
+          if(!targets.length || targets.some(r=>!r)){
+            d.selected.clear();
+            return update("Group unavailable. Check for offline or replaced cameras.");
+          }
+          d.selected=new Set(targets.map(r=>r.key));
+        } else find("message").value=d.message=item;
+        update();
+      });
+      click("remove-"+type+"-"+i,()=>{list.splice(i,1);this._saveSpeakers(d);});
+    });
+  }
+
   _renderMore(versions, dvr, storageEnabled, mode, profile, active) {
     const tool = (key, icon, label) => this._uiButton(`hik-overlay-${key}-toggle`, icon, label);
     return `<section class="hc-sheet" aria-label="More tools">
       <div class="hc-tools">
         ${this._uiButton("hc-health","heart-pulse","System health")}
+        ${this._speakerTargets().length ? this._uiButton("hc-sp-open","bullhorn-outline","Camera speakers") : ""}
         ${this.config.show_alarm_dashboard !== false || this.config.show_audio_sentinel !== false ? this._uiButton("hc-events","timeline-clock-outline","Event centre") : ""}
         ${this.config.show_audio_controls !== false || this.config.show_audio_sentinel !== false ? tool("audio-console","waveform","Audio") : ""}
         ${storageEnabled ? tool("storage","harddisk","Storage") : ""}
@@ -7740,11 +7985,20 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
   _withStateIndex(callback, readings = null) {
     // The HA state collection can contain thousands of unrelated entities.
     // Scope lookup caches to one synchronous pass, never to a camera session.
-    const channels = new Map(), cameraEntries = [], audioEntries = [];
+    const channels = new Map(), cameraEntries = [], audioEntries = [], speakers = [], voices = [];
     const entries = [];
     const states = this._hass?.states || {};
     for (const id in states) {
-      if (!Object.hasOwn(states,id) || !(id.startsWith("camera.") || id.startsWith("sensor.") || id.startsWith("binary_sensor."))) continue;
+      if (!Object.hasOwn(states,id)) continue;
+      if (id.startsWith("tts.")) {
+        voices.push([id,states[id]]);
+        continue;
+      }
+      if (id.startsWith("media_player.")) {
+        if (states[id]?.attributes?.bridge_role === "camera_speaker") speakers.push([id,states[id]]);
+        continue;
+      }
+      if (!(id.startsWith("camera.") || id.startsWith("sensor.") || id.startsWith("binary_sensor."))) continue;
       const pair = [id,states[id]];
       entries.push(pair);
       if (id.startsWith("camera.")) cameraEntries.push(pair);
@@ -7756,7 +8010,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       channels.get(key).push(pair);
     }
     const outer = this._renderPass;
-    this._renderPass = {channels, entries, cameraEntries, audioEntries, readings};
+    this._renderPass = {channels, entries, cameraEntries, audioEntries, readings, speakers, voices};
     try {
       return callback();
     } finally {
@@ -7774,7 +8028,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     window.clearTimeout(this._audioFreshnessTimer);
     const focused = this.getRootNode?.()?.activeElement;
     const focusId = this.contains?.(focused) ? focused?.id : "";
-    const searchCursor = ["hc-debug-search","hc-find","hc-sound-search"].includes(focusId) ? focused.selectionStart : null;
+    const searchCursor = ["hc-debug-search","hc-find","hc-sound-search","hc-sp-message","hc-sp-name"].includes(focusId) ? focused.selectionStart : null;
     const messageOffset = this.querySelector(".hc-message-list")?.scrollTop || 0;
     const listOffset = this.querySelector(".hc-options")?.scrollTop || 0;
     const chipOffset = this.querySelector(".hc-cameras")?.scrollLeft || 0;
@@ -7787,10 +8041,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     }
     const cam = this.selectedCamera;
     const refs = cam ? this.refsForChannel(cam) : {};
-    if (this._voice && (!cam || this._voice.connection !== this._hass.connection ||
-        this._voice.id !== refs.camera || this._voice.revision !== this.getEntity(refs.camera)?.attributes?.identity_revision ||
-        this._voice.key !== this._cameraKey(cam) || !this._supportsTalkback() ||
-        this._voice.codec !== this.getEntity(refs.camera)?.attributes?.talkback_codec)) this._endVoice(this._voice);
+    if (this._voice && (!cam || !this._currentVoiceTarget(this._voice) || this._voice.id !== refs.camera ||
+        this._voice.key !== this._cameraKey(cam) || !this._supportsTalkback()))
+      this._endVoice(this._voice, "Talk stopped · camera or connection changed");
     this._selectedEntity = refs.camera;
     this._audioStatusEntity = refs.audioStreamStatus;
     if (this._soundDraft && (this._videoAccessoryPanel !== "audio_console" || this._soundDraft.entry !== cam?.entry_id ||
@@ -7959,7 +8212,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     const miniMicAvailable = isMiniMode && !playbackActive && talkAvailable;
     const talkLabel = talkMode === "toggle" ? (talkActive ? "End talk" : "Start talk") : "Hold to talk";
     const voiceNotice = talkActive ? (this._talkActive ? "Mic live" : "Connecting microphone…") :
-      this._voiceError?.key === this._selectedKey ? this._voiceError.reason : "";
+      this._voiceError && this._voiceError.key === this._selectedKey ? this._voiceError.reason : "";
     const showMiniActionBar = isMiniMode && !this._gridMode && !playbackActive && !this._playbackOverlayVisible;
     const miniPtz = showMiniActionBar && this.config.show_controls !== false;
     const miniPtzOpen = miniPtz && ptz && this._controlsVisible;
@@ -8897,6 +9150,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
             color:white; background:#b32635; }
           .hc-voice { position:absolute; z-index:5; top:22%; right:8px; max-width:86%;
             padding:5px 10px; font-weight:600; border-radius:10px; pointer-events:none; }
+          .hc-shell button.hc-voice { pointer-events:auto; font:inherit; border:0; cursor:pointer; }
           .hc-nav,.hc-fields,.hc-tools { display:grid; gap:8px; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); }
           .hc-shell .hc-nav .hc-action { min-height:48px; white-space:nowrap; }
           .hc-shell .hc-nav .hc-alarming ha-icon { color:var(--hc-red); }
@@ -8906,6 +9160,19 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           .hc-sheet,.hc-dock { border-radius:14px; background:var(--hc-tint); padding:var(--hc-pad);
             border:1px solid var(--hc-line); display:grid; grid-template-columns:minmax(0,1fr); gap:var(--hc-gap); }
           .hc-sheet strong { font-size:16px; }
+          .hc-speaker-list { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(100%,202px),1fr)); }
+          .hc-output { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; padding:12px;
+            background:var(--hc-layer); border:1px solid var(--hc-line); border-radius:14px; align-content:start; }
+          .hc-output:has([aria-pressed="true"]) { border-color:var(--hik-accent); }
+          .hc-speakers label { display:grid; gap:7px; font-weight:550; }
+          .hc-speakers :is(textarea,select,input[type="text"]) { background:var(--hc-layer); color:var(--hc-ink);
+            width:100%; min-width:0; border:1px solid var(--hc-line); border-radius:10px; padding:12px;
+            font:inherit; min-height:44px; resize:vertical; }
+          .hc-shell .hc-speakers .hc-action { white-space:normal; overflow-wrap:anywhere; }
+          .hc-speaker-save input,.hc-sp-saved button:first-child { flex:1 1 145px; }
+          .hc-shell .hc-sp-saved button:first-child { justify-content:flex-start; text-align:left; padding:8px 12px; }
+          .hc-output output { font-variant-numeric:tabular-nums; }
+          .hc-speakers [role="status"]:empty { display:none; }
           .hc-control-body { display:flex; align-items:center; gap:18px; justify-content:space-evenly; }
           .hc-control-body.speed-left { flex-direction:row-reverse; }
           .hc-control-body.speed-above { flex-direction:column-reverse; }
@@ -9001,6 +9268,17 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
           .hc-shell .hc-sentinel .hc-mic:disabled { opacity:1; border-style:dashed; }
           .hc-session,.hc-sound-history { padding:12px 14px; margin:10px 0; border:1px solid var(--hc-line); border-radius:14px; background:var(--hc-layer); }
           .hc-session .hc-secondary { margin-top:4px; }
+          .hc-intercom { display:grid; gap:10px; }
+          .hc-intercom strong { overflow-wrap:anywhere; }
+          .hc-intercom .hc-row > .hc-secondary,.hc-talk-error > span { flex:1 1 200px; margin:0; }
+          .hc-intercom .hc-pair { min-width:0; }
+          .hc-talk-mode { display:flex; padding:3px; border-radius:14px; background:var(--hc-bg); }
+          .hc-shell .hc-talk-mode .hc-action { min-width:64px; }
+          .hc-shell .hc-talk-mode .hc-action[aria-pressed="false"] { background:transparent; border-color:transparent; }
+          .hc-shell #hc-sentinel-talk { flex:0 1 164px; touch-action:none; user-select:none; }
+          @container (max-width:460px) {
+            .hc-shell #hc-sentinel-talk { flex:1 1 100%; }
+          }
           .hc-shell .hc-session .hc-stop-session { color:var(--hc-red); border-color:currentColor; white-space:normal; }
           .hc-sound-counts { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
           .hc-sound-counts span { background:var(--hc-tint); border-radius:8px; padding:5px 9px; font-size:13px; }
@@ -9167,7 +9445,9 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
                   ${this._gridMode ? this._renderGridView() : emptyPlayback
                     ? '<div id="hc-playback-empty" aria-hidden="true"></div>'
                     : '<div id="hikvision-video-host"></div>'}
-                  ${voiceNotice && talkAvailable ? `<span class="hc-voice" role="status">${this.escapeHtml(voiceNotice)}</span>` : ""}
+                  ${voiceNotice && talkAvailable ? (talkActive
+                    ? `<span class="hc-voice" role="status">${this.escapeHtml(voiceNotice)}</span>`
+                    : `<button type="button" id="hc-dismiss-voice" class="hc-voice" title="Dismiss Talk message">${this.escapeHtml(voiceNotice)} ×</button>`) : ""}
                   ${controls ? controls.pad : ""}
                   ${isMiniMode ? `
                   ${soundCaption}
@@ -9241,6 +9521,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
             ${pane === "playback" ? this._renderRecording(camAttrs,playbackState,playbackPresets,playbackActive) : ""}
             ${pane === "more" ? this._renderMore(versionInfo,dvr,storagePanelSupported,streamMode,streamProfile,playbackActive) : ""}
             ${pane === "health" ? this._renderHealth(versionInfo,refs,globalRefs) : ""}
+            ${pane === "speakers" ? this._renderSpeakers() : ""}
             ${pane === "events" ? this._renderEvents() : ""}
             ${this._videoAccessoryPanel && pane !== "more" ? `<section class="hc-dock">
               ${pane === "alarm" ? this.renderAlarmOverlay(globalRefs, dvr, refs, storageSummary, playbackPanelSupported && online !== false && !playbackState.requestBusy && !camAttrs.identity_uncertain) : ""}
@@ -9341,6 +9622,7 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
     this.querySelector("#hc-details")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("alarm"));
     this.querySelector("#hc-more")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("more"));
     this._bindHealth(versionInfo,refs,globalRefs);
+    this._bindSpeakers();
     this._bindEvents();
     this._bindStrip();
     this.querySelector("#hc-audio")?.addEventListener("click", () => this._toggleVideoAccessoryPanel("audio_console"));
@@ -9552,6 +9834,16 @@ _renderAudioConsoleOverlay(refs = {}, streamMode = "", playbackActive = false, c
       ev.stopPropagation();
       await this._takeSnapshot();
     });
+    for (const mode of ["hold","toggle"]) {
+      this.querySelector("#hc-mode-" + mode)?.addEventListener("click", () => this._chooseTalkMode(mode));
+    }
+    for (const button of this.querySelectorAll("#hc-dismiss-voice, #hc-talk-dismiss")) {
+      button.onclick = ev => {
+        ev.stopPropagation();
+        this._voiceError = null;
+        this._queueRender();
+      };
+    }
     for (const button of this.querySelectorAll("#hik-mini-talk-toggle, #hc-talk, #hc-sentinel-talk")) {
       if (talkMode === "toggle") {
         button.addEventListener("click", (ev) => this._handleTalkToggle(ev));
