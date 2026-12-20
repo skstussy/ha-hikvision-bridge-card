@@ -4,6 +4,10 @@
 
 # HA Hikvision Bridge Card
 
+<p align="center">
+  <strong>☕ Tip Me</strong> · <a href="https://ko-fi.com/skstussy43571">Ko-fi</a> · <a href="https://www.paypal.com/donate/?hosted_button_id=G2PU9CH6A53HU">PayPal</a>
+</p>
+
 View a single camera or a live grid in Home Assistant. Move a PTZ camera inside the video, find a recording, inspect alarms and select microphones for Audio Sentinel. Use the **full card** for all tools or a **mini card** for a compact live view.
 
 [Bridge integration](https://github.com/skstussy/ha-hikvision-bridge) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [1.7.0 notes](RELEASE-1.7.0.md) · [Releases](https://github.com/skstussy/ha-hikvision-bridge-card/releases)
@@ -184,4 +188,8 @@ Read the [bridge troubleshooting guide](https://github.com/skstussy/ha-hikvision
 
 Run `node --check ha-hikvision-bridge-card.js` and `node --test --test-isolation=none tests/*.test.cjs` with Node.js 24. The optional browser check `node tests/stream-continuity.browser.cjs` requires Playwright and Chromium.
 
-Supporters receive priority consideration for bug reports and feature requests. [Ko-fi](https://ko-fi.com/skstussy43571) · [PayPal](https://www.paypal.com/donate/?hosted_button_id=G2PU9CH6A53HU) · [License](LICENSE)
+Supporters receive priority consideration for bug reports and feature requests. [License](LICENSE)
+
+<p align="center">
+  <strong>☕ Tip Me</strong> · <a href="https://ko-fi.com/skstussy43571">Ko-fi</a> · <a href="https://www.paypal.com/donate/?hosted_button_id=G2PU9CH6A53HU">PayPal</a>
+</p>
